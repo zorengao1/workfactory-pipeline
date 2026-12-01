@@ -21,7 +21,8 @@ def api_slot(config):
     if scope not in {'credential','model'}:raise ValueError('Unknown API limit scope')
     identity = hashlib.sha256((config.get('OPENAI_BASE_URL','')+'\0'+config['OPENAI_API_KEY']+
         ('\0'+config['OPENAI_MODEL'] if scope=='model' else '')).encode()).hexdigest()
-    root = Path(config.get('API_LOCK_DIR',Path.home()/'.cache/workfactory/api-locks'))/identity
+    lock_dir = Path(config.get('API_LOCK_DIR',Path.home()/'.cache/workfactory/api-locks'))
+    root = lock_dir/identity
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Never silently permit a second controller with a different limit.
     with (root/'config.lock').open('a+') as guard:
@@ -30,6 +31,20 @@ def api_slot(config):
         if policy.exists() and json.loads(policy.read_text())['limit'] != limit:
             raise ValueError('Shared API limit differs; stop all jobs before changing lock configuration')
         policy.write_text(json.dumps({'limit':limit}))
+    # Operator override, read on every call: write {"limit": N} to
+    # <API_LOCK_DIR>/cap.json to raise or lower concurrency for every process
+    # sharing this lock directory without restarting them; delete the file to
+    # fall back to the configured limit. Raising is bounded by
+    # API_MAX_CONCURRENCY_HARD so a stray value cannot open thousands of sockets.
+    cap_file = lock_dir/'cap.json'
+    if cap_file.exists():
+        try:
+            cap = int(json.loads(cap_file.read_text()).get('limit',0))
+        except (ValueError,TypeError,OSError,AttributeError,json.JSONDecodeError):
+            cap = 0
+        hard = int(config.get('API_MAX_CONCURRENCY_HARD',4096))
+        if 0 < cap <= hard:
+            limit = cap
     selected = None
     try:
         while selected is None:

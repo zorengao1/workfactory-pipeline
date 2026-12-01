@@ -4,7 +4,7 @@
   "api_max_concurrency": 1,
   "api_limit_scope": "model",
   "max_agent_turns": 250,
-  "plan_max_turns": 20,
+  "plan_max_turns": 40,
   "initial_build_retries": 3,
   "repair_rounds": 3,
   "allowed_reference_formats": [],
@@ -28,7 +28,12 @@
   },
   "retrieval": {
     "backend": "responses_web_search",
-    "candidate_attempts": 3
+    "model": "gpt-6.1-sol",
+    "candidate_attempts": 3,
+    "models": [
+      "gpt-6.1-sol",
+      "gpt-6.2-sol"
+    ]
   },
   "skill_discovery": {
     "enabled": true,
@@ -39,13 +44,28 @@
     "extra_candidates": 10,
     "max_research_rounds": 1,
     "min_similarity": 0.4,
-    "max_skill_words": 4000,
     "min_selected": 2,
-    "max_selected": 4,
     "min_operations": 6,
     "min_chain_depth": 4,
     "neighbor_min_similarity": 0.5,
     "neighbor_max_similarity": 0.85,
-    "skill_route_min_selected": 1
+    "skill_route_min_selected": 1,
+    "usage_penalty": 0.03
+  },
+  "model_fallback": {
+    "chain": [
+      "gpt-6.1-sol",
+      "mimo-v2.6-pro",
+      "gpt-6.2-sol"
+    ],
+    "modes": {
+      "gpt-6.1-sol": "responses",
+      "gpt-6.2-sol": "responses",
+      "mimo-v2.6-pro": "chat"
+    },
+    "retrieval_chain": [
+      "gpt-6.1-sol",
+      "gpt-6.2-sol"
+    ]
   }
 }

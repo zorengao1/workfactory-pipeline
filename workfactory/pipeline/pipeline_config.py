@@ -44,10 +44,21 @@ def source_cases(policy):
                       '请求固定为根目录 REQUEST.txt，参考文件放 inputs，成果放 outputs。',
             **case.get('constraints', {})}
         constraints['external_retrieval'] = False
+        scale = policy.get('task_scale')
+        if scale:
+            constraints['task_scale'] = (f"任务规模以一名专业人员一次集中工作能完成为准。成果文件不超过 {scale['max_deliverables']} 份，"
+                f"参考输入文件不超过 {scale['max_reference_files']} 份。来源职责或技能较多时选取其中衔接最紧密的一部分，不必全部覆盖。"
+                "在这个规模内保持专业深度，不以堆砌文件数量体现难度。")
         if policy.get('reference_file_count') is not None:
             constraints['reference_file_count'] = policy['reference_file_count']
         case['constraints'] = constraints
     return cases
+
+
+def apply_model_fallback(config, policy):
+    """Expose the fallback chain and per-model API mode to the client layer."""
+    rules = policy.get('model_fallback') or {}
+    return {**config, '_MODEL_FALLBACK': list(rules.get('chain') or []), '_MODEL_MODES': dict(rules.get('modes') or {})}
 
 
 def stage_config(config, stage):

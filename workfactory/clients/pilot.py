@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import socket
 import time
 import urllib.error
@@ -109,15 +110,58 @@ def complete_once(config, messages, max_tokens, tool_definitions=None):
     return result
 
 
+def model_chain(config):
+    """Primary model first, then the configured fallbacks in order."""
+    primary = config.get('OPENAI_MODEL')
+    chain = [primary] if primary else []
+    for model in config.get('_MODEL_FALLBACK') or []:
+        if model not in chain:
+            chain.append(model)
+    modes = config.get('_MODEL_MODES') or {}
+    pairs = [(model, modes.get(model, config.get('OPENAI_API_MODE'))) for model in chain]
+    return pairs or [(None, config.get('OPENAI_API_MODE'))]
+
+
 def complete(config, messages, max_tokens, tool_definitions=None):
     from workfactory.clients.api_gate import api_slot
-    with api_slot(config):
-        return _complete_with_retries(config, messages, max_tokens, tool_definitions)
+    failures = []
+    chain = model_chain(config)
+    for index, (model, mode) in enumerate(chain):
+        attempt_config = {**config, 'OPENAI_MODEL': model} if model else dict(config)
+        if mode:
+            attempt_config['OPENAI_API_MODE'] = mode
+        try:
+            with api_slot(attempt_config):
+                response = _complete_with_retries(attempt_config, messages, max_tokens, tool_definitions)
+            if model: response['served_by'] = model
+            if index and model:
+                record_failover(config, model, failures)
+            return response
+        except Exception as exc:
+            failures.append({'model': model, 'error': type(exc).__name__ + ' ' + str(exc)[:200]})
+            if index + 1 == len(chain):
+                record_failover(config, None, failures)
+                raise
+            continue
+
+
+def record_failover(config, switched_to, failures):
+    """Keep one line per model switch so a task can be tagged with what actually ran."""
+    target = config.get('_FAILOVER_LOG')
+    entry = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'switched_to': switched_to, 'failures': failures}
+    if target:
+        with Path(target).open('a') as log:
+            log.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    print(json.dumps({'model_failover': entry}, ensure_ascii=False), flush=True)
 
 
 def _complete_with_retries(config, messages, max_tokens, tool_definitions=None):
     attempts=int(config.get('TRANSPORT_ATTEMPTS',1))
-    for attempt in range(attempts):
+    # Throttling is counted apart from transport faults: a per-minute quota clears by waiting.
+    throttle_limit=int(config.get('RATE_LIMIT_ATTEMPTS',12));throttled=0;attempt=-1
+    throttle_wait=float(config.get('RATE_LIMIT_MAX_WAIT',1800));throttled_for=0.0
+    while True:
+        attempt+=1
         current=dict(config)
         if attempt and config.get('_STREAM_LOG'):
             p=Path(config['_STREAM_LOG']);current['_STREAM_LOG']=str(p.with_name(p.stem+f'-retry-{attempt:02d}'+p.suffix))
@@ -127,7 +171,14 @@ def _complete_with_retries(config, messages, max_tokens, tool_definitions=None):
                 p=Path(config['_STREAM_LOG']).with_suffix('.transport.jsonl')
                 with p.open('a') as log:
                     log.write(json.dumps({'attempt':attempt+1,'error_type':type(exc).__name__,'message':str(exc).replace(config['OPENAI_API_KEY'],'[REDACTED]')})+'\n')
-            if attempt+1==attempts:raise
+            if isinstance(exc,TransientAPIError) and 'HTTP 429' in str(exc):
+                throttled+=1;attempt-=1
+                if throttled>throttle_limit or throttled_for>=throttle_wait:raise
+                delay=min(20*throttled,120)+random.uniform(0,10)
+                throttled_for+=delay
+                time.sleep(delay)
+                continue
+            if attempt+1>=attempts:raise
             time.sleep(min(5*(attempt+1),15))
 
 
@@ -149,6 +200,16 @@ def run_stage(stage, inputs, destination, config, max_tokens):
     started = time.monotonic()
     try:
         response = complete({**config,'_STREAM_LOG':str(folder/'stream.jsonl')}, messages, max_tokens)
+        # Unparseable or contract-violating output is re-requested, never repaired; every invalid response is kept.
+        for retry in range(1, int(config.get('JSON_PARSE_RETRIES', 2)) + 1):
+            try:
+                problems = output_errors(stage, json.loads(response["choices"][0]["message"].get("content") or ""), inputs)
+            except (ValueError, KeyError, TypeError) as exc:
+                problems = [type(exc).__name__ + " " + str(exc)]
+            if not problems:
+                break
+            save(folder / f"response-invalid-{retry:02d}.json", {"errors": problems, "response": response})
+            response = complete({**config,'_STREAM_LOG':str(folder/f'stream-retry-{retry:02d}.jsonl')}, messages, max_tokens)
     except Exception as exc:
         save(folder / "transport_error.json", {
             "stage": stage, "model": config["OPENAI_MODEL"],

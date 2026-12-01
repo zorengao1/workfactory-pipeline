@@ -21,3 +21,6 @@ dist/
 # Downloaded source pools and generated task manifests
 data/
 .venv/
+
+# Sample bundles handed to reviewers (task inputs, trajectories, outputs)
+deliveries/
