@@ -322,6 +322,7 @@ def main():
     a.add_argument('--seed',type=int,default=settings['sampling_seed'])
     a.add_argument('--occupation-filter',default=settings.get('occupation_filter'));a.add_argument('--digitizable',nargs='+',default=settings.get('digitizable_levels',['yes']),choices=['yes','limited'])
     a.add_argument('--skill-index',default=settings.get('skill_index_dir'));a.add_argument('--deliverable-manifest',help='JSON list of {url,title,publisher} for known real deliverables')
+    a.add_argument('--duties',nargs=2,type=int,default=[4,6],metavar=('MIN','MAX'),help='How many duties each occupation-based case lists (default 4 6)')
     a.add_argument('--usage-ledger',help='JSON file of earlier picks; read if present and updated, so later batches favour unused sources')
     args=p.parse_args()
     if args.action=='fetch-onet':print('Occupation records',len(fetch_onet(args.version)))
@@ -330,7 +331,7 @@ def main():
         shares=dict(settings.get('route_shares',{}))
         if args.route:shares={k:float(v) for k,v in (item.split('=',1) for item in args.route)}
         print(json.dumps(build_cases(args.total,args.seed,shares,args.occupation_filter,tuple(args.digitizable),
-                                     args.skill_index,args.deliverable_manifest,args.usage_ledger),indent=2,ensure_ascii=False))
+                                     args.skill_index,args.deliverable_manifest,args.usage_ledger,tuple(args.duties)),indent=2,ensure_ascii=False))
 
 
 if __name__=='__main__':main()

@@ -17,7 +17,7 @@ DEFAULTS = dict(enabled=True, backend='local_index', index_dir='data/skill_index
                 per_query=5, initial_candidates=15, extra_candidates=10, max_research_rounds=1,
                 min_similarity=0.4, max_skill_words=None, neighbor_min_similarity=0.5,
                 neighbor_max_similarity=0.85, min_selected=2, max_selected=None,
-                skill_route_min_selected=1, min_operations=6, min_chain_depth=4,
+                skill_route_min_selected=1, min_capabilities=3, min_operations=6, min_chain_depth=4,
                 max_operations=None, max_chain_depth=None,
                 usage_penalty=0.03)
 CAP = obj(id=TEXT, operation=TEXT, input=TEXT, output=TEXT)
@@ -49,7 +49,7 @@ def settings(config):
     if policy['backend'] != 'local_index':
         raise ValueError('Skill discovery only supports the local_index backend, got ' + str(policy['backend']))
     for key in ('per_query', 'initial_candidates', 'extra_candidates', 'min_selected',
-                'skill_route_min_selected', 'min_operations', 'min_chain_depth'):
+                'skill_route_min_selected', 'min_capabilities', 'min_operations', 'min_chain_depth'):
         if type(policy[key]) is not int or policy[key] < 1:
             raise ValueError('Invalid skill discovery setting ' + key)
     if type(policy['max_research_rounds']) is not int or policy['max_research_rounds'] < 0:
@@ -262,8 +262,8 @@ def _enrich(case, folder, config, policy, index):
         review = ask(kind + '-' + str(round_no), payload, JUDGE, folder, config)
         plan = dict(objective=review['objective'], capabilities=review['capabilities'])
         errors = review_errors(plan, review, documents, policy, synthesis)
-        if len(plan['capabilities']) < 3 or len({c['id'] for c in plan['capabilities']}) != len(plan['capabilities']):
-            errors.append('At least three distinct capabilities required')
+        if len(plan['capabilities']) < policy['min_capabilities'] or len({c['id'] for c in plan['capabilities']}) != len(plan['capabilities']):
+            errors.append('Capabilities must be distinct and number at least %d' % policy['min_capabilities'])
         if anchor and 'skill-' + anchor not in {s['source_id'] for s in review['selected']}:
             errors.append('Anchor skill must be part of the workflow')
         save(round_dir / 'coverage.json', dict(review=review, errors=errors, candidate_count=len(documents)))
