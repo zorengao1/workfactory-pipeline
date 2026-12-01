@@ -10,7 +10,7 @@ def main():
     a=p.parse_args();root=Path(a.stage_directory)
     validation=read_json(root/'validation.json')
     if not validation['pass']:raise ValueError('cannot export a rejected stage as a candidate')
-    requests=sorted(root.glob('[0-9][0-9]-request.json'))
+    requests=sorted(root.glob('[0-9]*-request.json'),key=lambda f:int(f.name.split('-')[0]))
     last=requests[-1];request=read_json(last)
     response=read_json(last.with_name(last.name.replace('request','response')))
     messages=[*request['messages'],response['choices'][0]['message']]

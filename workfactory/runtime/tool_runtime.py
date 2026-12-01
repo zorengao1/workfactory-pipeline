@@ -177,6 +177,18 @@ class Broker:
         raise ValueError('unknown tool')
 
 
+def clip_output(result, limit):
+    """Bound command output kept in the conversation; the full result is already saved to the tool log."""
+    if not isinstance(result, dict) or limit <= 0: return result
+    clipped = dict(result)
+    for key in ('stdout', 'stderr'):
+        text = clipped.get(key)
+        if isinstance(text, str) and len(text) > limit:
+            half = limit // 2
+            clipped[key] = text[:half] + f'\n...[已省略中间 {len(text) - 2 * half} 个字符，可用 head、tail、grep 或切片缩小输出范围后重新查看]...\n' + text[-half:]
+    return clipped
+
+
 def run_agent(stage, inputs, root, logs, config, writable=(), max_turns=18, resume_messages=None, reuse_resume_readbacks=True):
     from workfactory.runtime.docker_runtime import DockerRuntime
     settings=dict(config.get('_POLICY',{}).get('sandbox',{}))
@@ -238,10 +250,20 @@ def _run_agent(stage, inputs, root, logs, config, writable, max_turns, resume_me
         save(logs/'validation.json',{'pass':not errors,'errors':errors,'before':before,'after':after})
         save(logs/'parsed.json',parsed)
         return parsed if not errors else None
+    policy=config.get('_POLICY',{})
+    output_cap=int(policy.get('sandbox',{}).get('max_output_chars',0))
     for turn in range(max_turns):
         start = time.monotonic()
         max_tokens=int(config.get('MAX_OUTPUT_TOKENS',9000))
         save(logs/f'{turn:02d}-request.json',{'model':config['OPENAI_MODEL'],'messages':messages,'tools':available,'max_tokens':max_tokens})
+        if turn and not config.get('KEEP_ALL_REQUEST_HISTORIES'):
+            # The conversation is append-only, so an earlier request is a prefix of the newest one.
+            earlier=logs/f'{turn-1:02d}-request.json'
+            if earlier.exists() and (logs/f'{turn-1:02d}-response.json').exists():
+                kept=json.loads(earlier.read_text())
+                if 'messages' in kept:
+                    save(earlier,{'model':kept['model'],'max_tokens':kept['max_tokens'],'message_count':len(kept['messages']),
+                                  'messages_in':f'first message_count entries of {turn:02d}-request.json or any later request'})
         try:
             response = complete({**config,'_STREAM_LOG':str(logs/f'{turn:02d}-stream.jsonl')},messages,max_tokens,available)
         except Exception as exc:
@@ -282,7 +304,7 @@ def _run_agent(stage, inputs, root, logs, config, writable, max_turns, resume_me
                 # Preserve failed calls for later trace filtering.
                 save(logs/f'{turn:02d}-tool-{call["id"]}.json',result)
                 messages.append({'role':'tool','tool_call_id':call['id'],
-                                 'content':json.dumps(result,ensure_ascii=False)})
+                                 'content':json.dumps(clip_output(result,output_cap),ensure_ascii=False)})
             continue
         save(logs/'validation.json',{'pass':False,'errors':['Tool stages must finish with submit_result; prose cannot bypass submission gates'],
                                    'before':before,'after':inventory(Path(root))})

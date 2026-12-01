@@ -4,7 +4,10 @@ import runpy
 import sys
 
 COMMANDS = {
-    'batch': ('workfactory.pipeline.batch_generate', '生成任务环境和教师轨迹'),
+    'batch': ('workfactory.pipeline.batch_generate', '生成任务环境和教师轨迹，可用 --segment 分段'),
+    'batch-env': ('workfactory.pipeline.batch_generate', '第一段：从入口到构建审查，产出任务包'),
+    'batch-probe': ('workfactory.pipeline.batch_generate', '第二段：探针，检查环境干净程度'),
+    'batch-teacher': ('workfactory.pipeline.batch_generate', '第三段：教师执行，产出轨迹'),
     'sources': ('workfactory.sources.source_pools', '下载来源并生成候选输入'),
     'models': ('workfactory.operations.run_models', '分别运行多个模型批次'),
     'report': ('workfactory.exports.batch_report', '汇总批次状态'),

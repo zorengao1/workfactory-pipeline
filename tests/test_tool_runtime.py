@@ -86,3 +86,28 @@ class FileBoundaryTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class OutputClipTests(unittest.TestCase):
+    def test_long_command_output_is_bounded_and_short_output_untouched(self):
+        from workfactory.runtime.tool_runtime import clip_output
+        long={'exit_code':0,'stdout':'a'*5000+'MIDDLE'+'z'*5000,'stderr':''}
+        clipped=clip_output(long,2000)
+        self.assertLess(len(clipped['stdout']),2200);self.assertTrue(clipped['stdout'].startswith('a') and clipped['stdout'].endswith('z'))
+        self.assertNotIn('MIDDLE',clipped['stdout']);self.assertIn('已省略',clipped['stdout'])
+        self.assertEqual(len(long['stdout']),10006)
+        short={'exit_code':0,'stdout':'ok','stderr':''}
+        self.assertEqual(clip_output(short,2000),short);self.assertEqual(clip_output({'error':'x'},10),{'error':'x'})
+
+
+class TurnFileTests(unittest.TestCase):
+    def test_export_uses_the_numerically_last_turn_beyond_ninety_nine(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for turn in (5,99,100,101):
+                (root/f'{turn:02d}-request.json').write_text(json.dumps({'model':'m','tools':[],'messages':[{'role':'user','content':str(turn)}]}))
+                (root/f'{turn:02d}-response.json').write_text(json.dumps({'model':'m','choices':[{'message':{'role':'assistant','content':'done '+str(turn)}}]}))
+            (root/'validation.json').write_text(json.dumps({'pass':True,'after':{}}));(root/'parsed.json').write_text('{}')
+            subprocess.run([sys.executable,'-m','workfactory.exports.export_trace',str(root),'--output',str(root/'t.json')],check=True,cwd=str(Path(__file__).resolve().parents[1]))
+            self.assertEqual(json.loads((root/'t.json').read_text())['messages'][-1]['content'],'done 101')

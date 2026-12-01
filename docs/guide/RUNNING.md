@@ -18,6 +18,14 @@
 
 03 默认由模型自主选择规划、检查和修订顺序，不固定运行 03A 至 03E。工具包括 save_plan、update_plan、check_plan、review_plan、submit_plan。审核使用同一阶段模型的新上下文。
 
+规划修订使用 patch_plan 按 id 增改删单个条目，不必重发整份计划。独立审核第 1 轮尽量完整列出问题，之后各轮重点核对旧问题的修复和改动带来的新矛盾，不必重新普查未改动的部分；但任何新发现的、会改变结果或迫使猜测的问题仍必须阻断提交，纯措辞类进入 suggestions。plan_max_turns 默认 40。文字阶段输出无法解析为 JSON 或不符合输出契约时重新请求，最多两次，由 JSON_PARSE_RETRIES 控制，不修补原文，无效响应保存为 response-invalid-NN.json。
+
+规划达到轮数上限时，同一次尝试内载入最后一版方案和未关闭的问题继续修订，次数由 plan_resume_rounds 控制，默认 1，意图不重新生成。接口返回 429 时按 20 秒起步逐次加长等待并重试，上限由 RATE_LIMIT_ATTEMPTS 控制，默认 12 次，不计入 TRANSPORT_ATTEMPTS。
+
+容器内命令的 stdout 与 stderr 进入对话时默认完整保留。配置 sandbox.max_output_chars 为正数时各保留首尾共该数量的字符，完整结果仍保存在工具日志。
+
+任务规模默认不设上限，由来源和意图自然决定。需要时可配置 task_scale 的 max_deliverables 与 max_reference_files。
+
 提交要求当前版本通过结构检查与独立审核，所有实质问题都有关闭证据。计算口径、单位、时间窗和跨文件矛盾不能降为普通建议。合理的重复信息和业务冗余允许保留。修改后原审核失效。达到 plan_max_turns 上限仍未通过就停止并保留失败记录，不进入 04。默认上限为 20，可在管线策略中配置。
 
 03 使用 stage_models 和 stage_credentials 中的 03_plan 配置，接口必须支持函数工具调用。纯文字接口不能承担此阶段，不会自动替换模型。03 不构建实际文件，沿用原有六块计划结构交给 04。
@@ -61,12 +69,12 @@ python3 scripts/check_environment.py
 python3 -m unittest discover -s tests -v
 ```
 
-config/source-pools.json 控制 O*NET 版本、职业筛选表、技能索引位置、各路数量与抽样种子。data/source_pools/statistics.json 给出各路候选输入数量。候选输入数量不等于已生成环境或已验收轨迹数量。更换来源或配置后应创建新的批次目录。
+config/source-pools.json 控制 O*NET 版本、职业筛选表、技能索引位置、总条数、各路占比与抽样种子。data/source_pools/statistics.json 给出各路候选输入数量。候选输入数量不等于已生成环境或已验收轨迹数量。更换来源或配置后应创建新的批次目录。
 
 小批量验证可以显式减少数量。
 
 ```bash
-python3 -m workfactory.sources.source_pools build --occupations 23 --skill-cases 4 --mixed-cases 4 --deliverable-cases 4
+python3 -m workfactory.sources.source_pools build --total 20
 ```
 
 每个职业不强制包含全部职责，只要求模型从来源支持的工作中选择一个可数字化执行的目标。业务情境和具体企业数据的合成须标注。
@@ -148,7 +156,7 @@ GitHub 保存源码、配置、提示词、测试、说明、Dockerfile 和小�
 
 scripts/prepare_mixed_inputs.py 为指定职业预览 mixed 路的技能召回与模型判断，结果可作为小批量输入。候选由本地索引提名，模型判断真实适用性。
 
-启用 external_retrieval 时显式配置 retrieval.backend 为 responses_web_search，并在外部凭据文件配置 OPENAI_API_MODE=responses。联网只发生在来源准备阶段，探针和教师只使用冻结后的可见任务材料。原生 web_search 请求强制执行检索并保存来源列表；候选真实交付物经下载和解析验证，失败候选逐个保留，不以搜索摘要代替已下载文件。最多检索三份候选，仍无可读文件则停止该任务。下载检查 Content-Length，截断文件保留后从同一 URL 重新获取。
+启用 external_retrieval 时显式配置 retrieval.backend 为 responses_web_search。retrieval.model 指定联网检索使用的模型，默认 gpt-6.1-sol，检索请求固定走 Responses 接口，与主模型共用凭据文件中的地址和密钥。其余阶段使用 --model 指定的主模型，例如 deepseek-v4.1-flash-1017。未配置 retrieval.model 时，需在外部凭据文件配置 OPENAI_API_MODE=responses，由主模型承担检索。联网只发生在来源准备阶段，探针和教师只使用冻结后的可见任务材料。原生 web_search 请求强制执行检索并保存来源列表；候选真实交付物经下载和解析验证，失败候选逐个保留，不以搜索摘要代替已下载文件。最多检索三份候选，仍无可读文件则停止该任务。下载检查 Content-Length，截断文件保留后从同一 URL 重新获取。
 
 python3 scripts/prepare_mixed_inputs.py --occupations 13-1151.00 17-2081.00 27-3031.00 --config /secure/model.env --audit runs/skill-discovery-preview --output data/source_pools/gpt-mixed-three-timed.json
 
@@ -227,23 +235,39 @@ python3 -m workfactory.exports.harbor_export \
 
 缺少 route 的旧输入按阶段推断为前三路之一，不追加任何来源。skill 和 mixed 在技能索引缺失时直接报错，deliverable 取不到可读文件时停止该任务，各路之间不互相替代。
 
-`sources build` 一次生成四路输入。
+`sources build` 按总条数随机抽取四路输入，各路和各来源的数量都不固定。
 
 ```bash
-python3 -m workfactory sources build
-python3 -m workfactory sources build --digitizable yes limited --skill-cases 500 --mixed-cases 200 --deliverable-cases 200
-python3 -m workfactory sources build --deliverable-manifest /absolute/path/deliverables.json
+python3 -m workfactory sources build --total 5000
+python3 -m workfactory sources build --total 5000 --route occupation=0.4 --route mixed=0.4 --route skill=0.2
+python3 -m workfactory sources build --total 2000 --usage-ledger data/source_pools/usage.json
+python3 -m workfactory sources build --total 500 --digitizable yes limited --deliverable-manifest /absolute/path/deliverables.json
 ```
 
-数量参数取 -1 表示全部可用职业。当前每个职业或锚点在每一路只生成一条输入，更大批量需要同一来源生成多条不同输入，尚未实现。
+### 抽取与多样性
+
+每条输入独立抽取一次。先按 `route_shares` 抽路线，再抽来源。来源的权重是 先验 ÷ (1 + 已抽次数 ÷ 先验)，抽得越多权重越低，长期占比趋向先验，短期内不会集中。种子固定时结果可复现。
+
+| 路线 | 抽取顺序 |
+|---|---|
+| occupation、mixed、deliverable | SOC 大类，再抽职业，再抽 4 至 6 条职责 |
+| skill | 职业领域，再抽仓库，再抽技能 |
+
+SOC 大类的先验是该类可用职业数的 0.8 次方，职业多的大类多一些，但增长慢于职业数。大类内各职业先验相同。同一职业可以被抽到多次，每次抽到的职责不同，职责也按已抽次数降权，职业的全部职责会逐步轮到。抽到的职责写入任务范围，要求围绕这些职责设计工作。mixed 路按这几条职责召回技能，deliverable 路用它们作检索线索。
+
+技能锚点先按职业领域均衡。每个技能归到与其向量最接近的职业所在的 SOC 大类，各领域抽取机会相同，因此数量占多数的软件开发类技能不会占满这一路。这个归类只用于抽样均衡，本身比较粗，会有归错的情况。
+
+批次运行时另有一层降权。mixed 路每通过一组技能，就在批次目录的 `skill_usage.json` 里计数，之后的召回对已用技能的相似度减去 `usage_penalty × ln(1 + 次数)`，让较少用到的技能排到前面。
+
+`--usage-ledger` 把抽取次数保存到文件。后续批次读取同一文件，会优先抽之前少用的职业、职责和技能，任务编号也接着往下排。
+
+当前没有就业人数数据，常见职业没有额外加权。筛选表可以加入权重后再接入。实测抽取 5000 条时，459 个职业全部出现，单个职业 3 至 19 条，中位数 9 条，技能锚点 688 个，单个锚点最多 9 条，19 个领域各约 50 条。
 
 ### 各路之间的重叠
 
-各路之间不做互斥限制。进入 mixed 路的职业同时保留在 occupation 路，同一职业或技能本来就会产出多条任务。两路素材不同，occupation 路只凭职业职责设定情境，mixed 路受召回技能的工作流约束。
+各路之间不做互斥限制。同一职业会出现在 occupation、mixed 和 deliverable 三路，同一技能可以既作锚点又被 mixed 路选中，同一职业或技能本来就会产出多条任务。每条任务的 `source_metadata.skill_discovery.selected_ids` 记录实际使用的技能，可在批次结束后统计。
 
-skill 路的锚点独立抽样，不排除 mixed 路可能选中的技能。每条任务的 `source_metadata.skill_discovery.selected_ids` 记录实际使用的技能，可在批次结束后统计重叠并在意图层面去重。
-
-deliverable 路用职业的名称、描述和几条典型任务作为检索线索，线索只保存在 `source_metadata`，不进入意图素材。
+deliverable 路的检索线索只保存在 `source_metadata`，不进入意图素材。
 
 ### 职业筛选表
 
@@ -256,7 +280,7 @@ deliverable 路用职业的名称、描述和几条典型任务作为检索线�
 
 digitizable 依据 O*NET 工作活动重要度。体力、搬运、操控机器、驾驶、维修占主导的记为 no。医疗从业与医疗辅助类中直接照护病人的，以及数字与物理分数接近的，记为 limited。技能少的职业不会因此被剔除，它们保留在 occupation 路。mixed_route 取自 Qwen3-Embedding-8B 向量相似度，一半以上任务有相似度不低于 0.45 的技能记为 yes，另有 4 个经人工复核改为 no。supplemental_search 标出做过补充搜索的 14 个职业，便于单独查看其产出。
 
-当前计数为 yes 459、limited 153、no 404，其中 mixed_route 为 yes 的有 523 个。阈值来自小样本抽查，属于粗筛，最终是否对口由运行时的模型判断决定。默认只取 digitizable 为 yes 的职业。
+当前计数为 yes 459、limited 153、no 404，其中 mixed_route 为 yes 的有 523 个。阈值来自小样本抽查，属于粗筛，最终是否对口由运行时的模型判断决定。默认只取 digitizable 为 yes 的 459 个职业，其中 432 个可进 mixed 路。
 
 ### 本地技能索引
 
@@ -275,7 +299,7 @@ python3 scripts/export_skill_index.py --skills skills_final.parquet \
 
 ### skill 路
 
-1. 生成输入时从索引抽取锚点技能。只取正文 200 至 4000 词、有名称和描述、不缺配套文件的技能，按仓库轮流抽取，避免少数大仓库占满。锚点正文直接写入输入。
+1. 生成输入时从索引抽取锚点技能。只取正文 200 至 4000 词、有名称和描述、不缺配套文件的技能，按上文的领域、仓库、技能三级抽取。锚点正文直接写入输入。
 2. 运行时取与锚点向量相似度在 `neighbor_min_similarity` 和 `neighbor_max_similarity` 之间的技能作为候选。上限用于排除锚点的变体，候选彼此之间也按同一上限去掉近似版本，避免候选全是同一功能的不同写法。
 3. 模型分析锚点的用途、适用条件、前提和操作，提出工作情境，再判断哪些候选的产出能作为另一技能的输入。没有合适搭配时可以只用锚点。提示词为 `prompts/skills_compose.txt`。
 4. 程序校验锚点在选中技能之内，其余校验与 mixed 路相同。
@@ -296,7 +320,7 @@ python3 scripts/export_skill_index.py --skills skills_final.parquet \
 
 | 来源 | 生成方式 | 运行时 |
 |---|---|---|
-| 检索线索 | `--deliverable-cases`，每个职业一条 | 用 Responses 原生 web_search 找一份公开成果，下载并解析，最多尝试 `candidate_attempts` 个候选 |
+| 检索线索 | 随机抽取职业和职责 | 用 Responses 原生 web_search 找一份公开成果，下载并解析，最多尝试 `candidate_attempts` 个候选 |
 | 已知 URL | `--deliverable-manifest`，JSON 列表，每项含 url，可选 title 和 publisher | 直接下载并解析，不调用搜索 |
 
 两种来源共用下载完整性检查、容器内正文提取和质量检查。取得的文件成为该任务唯一的意图素材，原文件保留给 03 规划和 04 构建，可以按原有的复用规则作为任务输入。检索线索需要配置 `retrieval.backend` 为 `responses_web_search` 并使用 Responses 接口，缺少时该任务报错。清单中的 URL 须为公开的 HTTPS 地址，下载器不绕过登录或访问限制。交付物目前按任务各自检索，没有跨任务共享缓存和许可证记录。

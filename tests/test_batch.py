@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -65,3 +66,44 @@ class BatchTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class TaskScaleTests(unittest.TestCase):
+    def test_scale_limit_reaches_every_case_only_when_configured(self):
+        import json, tempfile
+        from pathlib import Path
+        from workfactory.pipeline.pipeline_config import source_cases
+        with tempfile.TemporaryDirectory() as tmp:
+            seeds=Path(tmp)/'c.json'
+            seeds.write_text(json.dumps([{'task_id':'a','stage':'01a_occupation','source_materials':[{'content':'x'}],'constraints':{}}]))
+            base={'source_cases':str(seeds),'allowed_reference_formats':[],'required_deliverable_formats':[]}
+            self.assertNotIn('task_scale',source_cases(base)[0]['constraints'])
+            text=source_cases({**base,'task_scale':{'max_deliverables':3,'max_reference_files':8}})[0]['constraints']['task_scale']
+            self.assertIn('3',text);self.assertIn('8',text)
+
+
+class SegmentTests(unittest.TestCase):
+    def setUp(self):
+        import workfactory.pipeline.batch_generate as bg
+        bg.attempt  # noqa: B018  keeps the module attribute referenced for patching
+    def test_segments_stop_where_they_should_and_gate_teacher_on_a_clean_probe(self):
+        from workfactory.pipeline import batch_generate
+        from workfactory.pipeline.batch_generate import run_case, StageRejected
+        import tempfile
+        case={'task_id':'t','stage':'01a_occupation','source_materials':[],'constraints':{}}
+        plan={'user_request':'r','nodes':[],'carriers':[],'relations':[],'reference_files':[],'deliverable_requirements':[]}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(batch_generate,'attempt',return_value={'result':{'completion':'complete','findings':[]}}), \
+                patch.object(batch_generate,'read_json',wraps=batch_generate.read_json):
+            (Path(tmp)/'a').mkdir(exist_ok=True);run_case(case,Path(tmp)/'a',{'OPENAI_MODEL':'m','OPENAI_API_KEY':'k','_POLICY':{}},1,'all')
+            self.assertEqual(json.loads((Path(tmp)/'a'/'t'/'status.json').read_text())['state'],'candidate_complete')
+        with tempfile.TemporaryDirectory() as tmp,patch.object(batch_generate,'attempt',return_value=object()):
+            run_case(case,Path(tmp)/'b',{'OPENAI_MODEL':'m','OPENAI_API_KEY':'k','_POLICY':{}},1,'environment')
+            self.assertEqual(json.loads((Path(tmp)/'b'/'t'/'status.json').read_text())['state'],'environment_ready')
+            run_case(case,Path(tmp)/'b',{'OPENAI_MODEL':'m','OPENAI_API_KEY':'k','_POLICY':{}},1,'environment')
+            self.assertEqual(batch_generate.attempt.call_count,1)  # a finished segment is not repeated
+        with tempfile.TemporaryDirectory() as tmp:
+            dest=Path(tmp)/'c'/'t';dest.mkdir(parents=True)
+            (dest/'status.json').write_text(json.dumps({'environment_ready':True,'environment_path':tmp,'plan_path':str(dest/'plan.json'),'environment_clean':False}))
+            (dest/'plan.json').write_text(json.dumps(plan))
+            with self.assertRaises(StageRejected):
+                batch_generate.teacher_segment(case,Path(tmp),plan,dest,{'OPENAI_MODEL':'m','_POLICY':{'require_clean_environment':True}})
