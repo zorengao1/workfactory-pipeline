@@ -1,0 +1,43 @@
+# WorkFactory solver sandbox v3.
+# Tooling aligned with what published office-work agent benchmarks preinstall for their agents
+# (OmegaUse-OfficeVal runner image, Workspace-Bench evaluation image, JobBench Harbor image,
+# APEX-Agents/Archipelago code-execution server): a shell, LibreOffice, PDF/OCR utilities and the
+# common Python/Node document libraries. No benchmark-specific tools; the agent works through bash.
+FROM python:3.12-slim-bookworm
+ENV DEBIAN_FRONTEND=noninteractive PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+ && apt-get -o Acquire::Retries=5 update \
+ && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+      libreoffice-writer libreoffice-calc libreoffice-impress \
+      poppler-utils qpdf ghostscript pandoc antiword libxml2-utils \
+      tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim graphviz \
+      bash coreutils curl ca-certificates file findutils grep sed gawk gzip tar zip unzip tree less procps jq ripgrep git sqlite3 \
+      fontconfig fonts-noto-cjk fonts-noto-core fonts-noto-color-emoji fonts-dejavu-core \
+      fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
+      nodejs npm \
+ && rm -rf /var/lib/apt/lists/* && fc-cache -f
+# Document libraries (union of the benchmark images; versions follow the newest pin among them where one exists).
+RUN pip install \
+      python-docx==1.2.0 openpyxl==3.1.5 python-pptx==1.0.2 XlsxWriter xlrd \
+      pypdf pdfplumber PyMuPDF pypdfium2 pdf2image reportlab fpdf2 pytesseract \
+      "markitdown[docx,pptx,xlsx,pdf]" mammoth \
+      pandas numpy scipy matplotlib seaborn statsmodels scikit-learn duckdb pyarrow \
+      Pillow lxml defusedxml beautifulsoup4 html5lib pyyaml tabulate tqdm opencv-python-headless
+# Node document libraries used by the Workspace-Bench and Archipelago office runtimes.
+RUN mkdir -p /opt/office-node && cd /opt/office-node && npm init -y >/dev/null \
+ && npm install --no-audit --no-fund docx@^9 pptxgenjs@^4 pdf-lib@^1.17 exceljs@^4 \
+ && npm cache clean --force
+ENV NODE_PATH=/opt/office-node/node_modules \
+    OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 NUMEXPR_NUM_THREADS=2 \
+    MPLBACKEND=Agg PAGER=cat
+# A uid without a passwd entry cannot create LibreOffice's default profile, so a plain
+# `soffice --headless --convert-to ...` exits with "User installation could not be completed".
+# OfficeVal and Archipelago ship a soffice wrapper for the same reason; this one supplies a profile directory.
+RUN printf '%s\n' '#!/bin/sh' \
+      'for a in "$@"; do case "$a" in -env:UserInstallation=*) exec /usr/bin/soffice "$@";; esac; done' \
+      'exec /usr/bin/soffice "-env:UserInstallation=file://${TMPDIR:-/tmp}/libreoffice-profile-$(id -u)" "$@"' \
+      > /usr/local/bin/soffice && chmod 755 /usr/local/bin/soffice && ln -s soffice /usr/local/bin/libreoffice
+RUN useradd --create-home --uid 1000 worker
+USER worker
+WORKDIR /task
+CMD ["sleep", "infinity"]

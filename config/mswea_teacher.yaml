@@ -1,0 +1,118 @@
+# Teacher stage on mini-swe-agent (https://mini-swe-agent.com), v2 tool-calling flow.
+# Kept as close to minisweagent/config/mini.yaml as an office task allows: the "solve this issue"
+# wording and the code-editing examples are replaced by the work request and a factual list of what
+# is installed in the sandbox. The format-error template is mini's default.
+# The observation template is the plain-text form LitellmModel uses by default (<returncode>/<output>),
+# with mini.yaml's rule for long output (first and last 5000 characters). mini.yaml's own template
+# renders output through jinja's `tojson`, which writes every non-ASCII character and <, >, & as a
+# backslash-u escape; that costs 3-4 tokens per CJK character and made tool output about 40% longer here.
+agent:
+  system_template: |
+    You are a helpful assistant that can interact with a computer.
+  instance_template: |
+    Please complete this work request:
+
+    <request>
+    {{task}}
+    </request>
+
+    You are working in `/task` inside a Linux container.
+
+    - `/task/REQUEST.txt` is the request above. `/task/inputs` holds the provided materials and is read-only.
+    - Save every deliverable under `/task/outputs`, in the file formats the request asks for.
+    - `/tmp` is writable scratch space. There is no network access.
+    - When you are done, the files in `/task/outputs` are what gets delivered.
+
+    ## What is installed
+
+    - Python 3.12 with python-docx, openpyxl, XlsxWriter, xlrd, python-pptx, pypdf, pdfplumber, PyMuPDF,
+      pypdfium2, pdf2image, reportlab, fpdf2, pytesseract, markitdown, mammoth, pandas, numpy, scipy,
+      matplotlib, seaborn, statsmodels, scikit-learn, duckdb, pyarrow, Pillow, lxml, beautifulsoup4, opencv.
+    - LibreOffice (`soffice --headless`) for converting documents and recalculating spreadsheet formulas.
+    - poppler-utils (`pdftotext`, `pdftoppm`, `pdfinfo`), qpdf, ghostscript, pandoc, antiword, tesseract
+      (English and Simplified Chinese), graphviz, jq, ripgrep, sqlite3, zip/unzip.
+    - Node.js with the docx, pptxgenjs, pdf-lib and exceljs packages (already on `NODE_PATH`).
+
+    ## Command Execution Rules
+
+    You are operating in an environment where
+
+    1. You issue at least one command
+    2. The system executes the command(s) in a subshell
+    3. You see the result(s)
+    4. You write your next command(s)
+
+    Each response should include:
+
+    1. **Reasoning text** where you explain your analysis and plan
+    2. At least one tool call with your command
+
+    **CRITICAL REQUIREMENTS:**
+
+    - Your response SHOULD include reasoning text explaining what you're doing
+    - Your response MUST include AT LEAST ONE bash tool call
+    - Directory or environment variable changes are not persistent. Every action is executed in a new subshell.
+    - However, you can prefix any action with `MY_ENV_VAR=MY_VALUE cd /path/to/working/dir && ...` or write/load environment variables from files
+    - Files you write (including under `/tmp`) do persist between commands.
+    - Submit your work and finish by issuing the following command: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+      Do not combine it with any other command. <important>After this command, you cannot continue working on this task.</important>
+
+    Example of a CORRECT response:
+    <example_response>
+    I need to see what materials were provided first. Let me list the task directory.
+
+    [Makes bash tool call with {"command": "ls -la /task /task/inputs"} as arguments]
+    </example_response>
+  step_limit: 250
+  cost_limit: 0
+environment:
+  cwd: /task
+  timeout: 300
+  container_timeout: 24h
+  env:
+    HOME: /tmp
+    PAGER: cat
+    MANPAGER: cat
+    LESS: -R
+    PIP_PROGRESS_BAR: 'off'
+    TQDM_DISABLE: '1'
+model:
+  observation_template: |
+    {%- if output.exception_info %}<exception>{{ output.exception_info }}</exception>
+    {% endif -%}
+    <returncode>{{ output.returncode }}</returncode>
+    {%- if output.output | length < 10000 %}
+    <output>
+    {{ output.output }}</output>
+    {%- else %}
+    <warning>Output too long: {{ output.output | length - 10000 }} characters in the middle were left out.</warning>
+    <output_head>
+    {{ output.output[:5000] }}</output_head>
+    <output_tail>
+    {{ output.output[-5000:] }}</output_tail>
+    {%- endif %}
+  format_error_template: |
+    {% if finish_reason is defined and (finish_reason == "length" or (finish_reason == "tool_calls" and not has_tool_calls)) -%}
+    Your previous response reached the output token limit (finish_reason={{ finish_reason }}) before you produced a tool call, so it was cut off. Respond more concisely and finish with exactly one bash tool call. If you need to think more, do so briefly.
+    {%- else -%}
+    Tool call error:
+
+    <error>
+    {{error}}
+    </error>
+
+    Here is general guidance on how to submit correct toolcalls:
+
+    Every response needs to use the 'bash' tool at least once to execute commands.
+
+    Call the bash tool with your command as the argument:
+    - Tool: bash
+    - Arguments: {"command": "your_command_here"}
+
+    If you want to end the task, please issue the following command: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
+    without any other command.
+    {%- endif %}
+  model_kwargs:
+    drop_params: true
+    max_tokens: 65536
+    timeout: 1800
