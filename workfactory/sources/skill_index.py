@@ -64,31 +64,42 @@ def material(doc, **extra):
                 attachments=doc['attachments'], attachments_missing=bool(doc['attachments_missing']), **extra)
 
 
-def sample_anchors(folder, count, seed, min_words=200, max_words=4000):
-    """Seeded anchors for the single-skill route: self-contained skills, round-robin over repositories."""
-    import random
+def anchor_pool(folder, min_words=200, max_words=4000):
+    """Self-contained skills usable as single-skill anchors, as (skill_id, repository)."""
     db = database(folder)
     try:
-        rows = db.execute("SELECT skill_id, source || ':' || repo FROM skills WHERE n_words BETWEEN ? AND ? "
+        return db.execute("SELECT skill_id, source || ':' || repo FROM skills WHERE n_words BETWEEN ? AND ? "
                           "AND attachments_missing=0 AND name<>'' AND description<>'' ORDER BY skill_id",
                           (min_words, max_words)).fetchall()
     finally:
         db.close()
-    groups = {}
-    for sid, repo in rows:
-        groups.setdefault(repo, []).append(sid)
-    rng = random.Random(seed)
-    order = sorted(groups)
-    rng.shuffle(order)
-    queues = [rng.sample(groups[r], len(groups[r])) for r in order]
-    picked = []
-    depth = 0
-    while len(picked) < count and any(depth < len(q) for q in queues):
-        picked += [q[depth] for q in queues if depth < len(q)]
-        depth += 1
-    if len(picked) < count:
-        raise SkillIndexError('Only ' + str(len(picked)) + ' eligible anchor skills in index')
-    return picked[:count]
+
+
+def skill_domains(folder, onet_codes, min_similarity=0.4):
+    """Assign each skill to the SOC major group of its closest occupation profile.
+
+    Used only to spread anchor sampling over professional domains; skills close to no
+    listed occupation are left out.
+    """
+    np = numpy()
+    index = load_index(folder)
+    wanted = set(onet_codes)
+    rows, majors = [], []
+    for code, items in index.by_occupation.items():
+        if code in wanted:
+            rows += [row for row, key in items if key.endswith('|profile')]
+            majors.append(code[:2] + '-0000')
+    if not rows:
+        raise SkillIndexError('No occupation profiles in index for domain assignment')
+    profiles = np.asarray(index.queries[rows], dtype=np.float32)
+    result = {}
+    for start in range(0, len(index.skill_ids), 8192):
+        scores = index.skills[start:start + 8192] @ profiles.T
+        best = scores.argmax(1)
+        top = scores[np.arange(scores.shape[0]), best]
+        for offset in np.flatnonzero(top >= min_similarity):
+            result[index.skill_ids[start + int(offset)]] = majors[int(best[offset])]
+    return result
 
 
 class SkillIndex:
@@ -118,15 +129,30 @@ class SkillIndex:
     def documents(self, skill_ids):
         return read_documents(self.folder, skill_ids)
 
+    def positions(self):
+        if not hasattr(self, 'rows'):
+            self.rows = {sid: n for n, sid in enumerate(self.skill_ids)}
+        return self.rows
+
     def candidates(self, onet_code, limit, per_query=8, min_similarity=0.4, min_words=50,
-                   max_words=4000, exclude=()):
+                   max_words=None, exclude=(), tasks=None, penalty=None):
         """Round-robin the best skills of the occupation profile and each task statement."""
         np = numpy()
         rows = self.by_occupation.get(onet_code)
         if not rows:
             raise SkillIndexError('Occupation has no precomputed query vectors ' + str(onet_code))
+        if tasks is not None:
+            # A case focused on some duties recalls by those duties plus the occupation profile.
+            keep = {str(t) for t in tasks}
+            rows = [(row, key) for row, key in rows if key.endswith('|profile') or key.rsplit('|', 1)[1] in keep]
         vectors = np.asarray(self.queries[[row for row, _ in rows]], dtype=np.float32)
         scores = vectors @ self.skills.T
+        if penalty:
+            # Skills already used often in this batch are pushed down so others surface.
+            position = self.positions()
+            for sid, amount in penalty.items():
+                if sid in position:
+                    scores[:, position[sid]] -= amount
         width = min(per_query + len(exclude) + 8, scores.shape[1])
         part = np.argpartition(-scores, width - 1, axis=1)[:, :width]
         ranked = []
@@ -150,7 +176,7 @@ class SkillIndex:
                     chosen[sid]['matched_queries'].append(key)
                     continue
                 doc = docs.get(sid)
-                if not doc or not min_words <= doc['n_words'] <= max_words:
+                if not doc or doc['n_words'] < min_words or (max_words is not None and doc['n_words'] > max_words):
                     skipped.add(sid)
                     continue
                 if len(chosen) >= limit:
@@ -161,11 +187,10 @@ class SkillIndex:
         return list(chosen.values())
 
     def neighbors(self, skill_id, limit, min_similarity=0.5, max_similarity=0.85, min_words=50,
-                  max_words=4000, exclude=()):
+                  max_words=None, exclude=()):
         """Related skills of an anchor that are neither its variants nor variants of each other."""
         np = numpy()
-        if not hasattr(self, 'rows'):
-            self.rows = {sid: n for n, sid in enumerate(self.skill_ids)}
+        self.positions()
         if skill_id not in self.rows:
             raise SkillIndexError('Anchor skill not in index ' + str(skill_id))
         scores = self.skills @ self.skills[self.rows[skill_id]]
@@ -177,7 +202,7 @@ class SkillIndex:
         found, rows = [], []
         for score, j in pool:
             doc = docs.get(self.skill_ids[j])
-            if not doc or not min_words <= doc['n_words'] <= max_words:
+            if not doc or doc['n_words'] < min_words or (max_words is not None and doc['n_words'] > max_words):
                 continue
             # Variants of one already chosen skill add nothing to compose with.
             if rows and float((self.skills[rows] @ self.skills[j]).max()) >= max_similarity:

@@ -24,7 +24,7 @@ def main():
     results = []
     rejected = []
     for code in args.occupations:
-        matches = [c for c in cases if c['task_id'] == 'onet-' + code.replace('.', '-')]
+        matches = [c for c in cases if c['source_metadata'].get('onet_code') == code and c['stage'] == '01a_occupation'][:1]
         if len(matches) != 1:
             raise ValueError('Unknown or duplicate occupation ' + code)
         case = matches[0]

@@ -58,7 +58,9 @@ class SkillIndexTests(unittest.TestCase):
             self.assertEqual(ids, {'ddd'})
             near = index.neighbors('ddd', 5, min_similarity=0.5, max_similarity=0.92, max_words=4000)
             self.assertEqual([d['id'] for d in near], ['bbb'])
-            self.assertEqual(index.neighbors('ddd', 5, 0.5, 0.92, exclude=['bbb']), [])
+            # No default word cap: a long skill is only excluded when a limit is given explicitly.
+            self.assertEqual([d['id'] for d in index.neighbors('ddd', 5, 0.5, 0.92, exclude=['bbb'])], ['aaa'])
+            self.assertEqual(index.neighbors('ddd', 5, 0.5, 0.92, max_words=4000, exclude=['bbb']), [])
             self.assertEqual([d['id'] for d in index.neighbors('ddd', 5, 0.5, 0.7, max_words=10000)], ['bbb'])
             both = skill_index.SkillIndex(build(Path(tmp) / 'second'))
             self.assertEqual([d['id'] for d in both.neighbors('ddd', 5, 0.5, 0.92)], ['aaa', 'bbb'])
@@ -66,6 +68,17 @@ class SkillIndexTests(unittest.TestCase):
                 index.neighbors('zzz', 3)
             with self.assertRaises(skill_index.SkillIndexError):
                 index.candidates('99-9999.00', 3)
+
+    def test_focus_tasks_usage_penalty_and_domains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = skill_index.SkillIndex(build(Path(tmp)))
+            only = index.candidates('11-1011.00', 4, per_query=1, min_similarity=0.5, tasks=[0])
+            self.assertEqual(sorted({q for d in only for q in d['matched_queries']}), ['11-1011.00|profile', '11-1011.00|task|0'])
+            pushed = index.candidates('11-1011.00', 1, per_query=1, min_similarity=0.5, tasks=[], penalty={'aaa': 0.5})
+            self.assertEqual([d['id'] for d in pushed], ['ddd'])
+            with patch.object(skill_index, 'load_index', return_value=index):
+                domains = skill_index.skill_domains(Path(tmp), ['11-1011.00'], 0.5)
+            self.assertEqual(domains, {'aaa': '11-0000', 'ddd': '11-0000'})
 
     def test_incomplete_or_inconsistent_index_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,18 +105,15 @@ class AnchorTests(unittest.TestCase):
         db.close()
         return Path(tmp)
 
-    def test_anchors_are_seeded_self_contained_and_spread_over_repositories(self):
+    def test_anchor_pool_keeps_only_self_contained_skills(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = self.folder(tmp)
-            first = skill_index.sample_anchors(folder, 4, 7)
-            self.assertEqual(first, skill_index.sample_anchors(folder, 4, 7))
-            self.assertTrue({'b1', 'c1'} <= set(first[:3]))
-            self.assertFalse({'short', 'needs', 'blank'} & set(skill_index.sample_anchors(folder, 8, 7)))
-            with self.assertRaises(skill_index.SkillIndexError):
-                skill_index.sample_anchors(folder, 9, 7)
+            ids = {sid for sid, _ in skill_index.anchor_pool(folder)}
+            self.assertEqual(len(ids), 8)
+            self.assertFalse({'short', 'needs', 'blank'} & ids)
             self.assertEqual(skill_index.read_documents(folder, ['b1'])['b1']['body'], 'body')
         with tempfile.TemporaryDirectory() as empty, self.assertRaises(skill_index.SkillIndexError):
-            skill_index.sample_anchors(Path(empty), 1, 1)
+            skill_index.anchor_pool(Path(empty))
 
 
 class FakeIndex:
@@ -113,8 +123,9 @@ class FakeIndex:
         self.batches = list(batches)
         self.calls = []
 
-    def candidates(self, code, limit, per_query, min_similarity, min_words, max_words, exclude=()):
+    def candidates(self, code, limit, per_query, min_similarity, min_words, max_words, exclude=(), tasks=None, penalty=None):
         self.calls.append((code, limit, list(exclude)))
+        self.recall = (tasks, penalty)
         return self.batches.pop(0) if self.batches else []
 
     def neighbors(self, anchor, limit, min_similarity, max_similarity, min_words, max_words, exclude=()):
@@ -173,6 +184,7 @@ class LocalDiscoveryTests(unittest.TestCase):
             result, model = self.run_local(tmp, index, [first, judged()], max_research_rounds=1)
             self.assertEqual(result['source_metadata']['skill_discovery']['rounds'], 2)
             self.assertEqual(index.calls[1][2], ['a'])
+            self.assertEqual(index.recall, (None, {}))
             self.assertEqual(model.call_args_list[1].args[1]['previous_feedback'][-1], 'verify')
             self.assertTrue(model.call_args_list[1].args[1]['final_round'])
 
@@ -193,6 +205,22 @@ class LocalDiscoveryTests(unittest.TestCase):
                 with self.assertRaises(DiscoveryRejected):
                     enrich_skills(copy.deepcopy(CASE), Path(tmp) / 'run', self.config(tmp))
                 model.assert_not_called()
+
+    def test_mixed_recall_uses_focus_duties_and_batch_skill_usage(self):
+        index = FakeIndex([[doc('a', 'Extract and compare quotes'), doc('b', 'Verify recommendation')]] * 2)
+        case = copy.deepcopy(CASE)
+        case['source_metadata']['focus_task_indexes'] = [2, 5]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {**self.config(tmp), '_SKILL_USAGE': str(Path(tmp) / 'usage.json')}
+            for name in ('one', 'two'):
+                with patch('workfactory.sources.skill_index.load_index', return_value=index), \
+                        patch('workfactory.sources.skills_discovery.ask', side_effect=[judged()]):
+                    enrich_skills(copy.deepcopy(case), Path(tmp) / name, config)
+            self.assertEqual(json.loads((Path(tmp) / 'usage.json').read_text()), {'a': 2, 'b': 2})
+            tasks, penalty = index.recall
+            self.assertEqual(tasks, [2, 5])
+            self.assertEqual(set(penalty), {'a', 'b'})
+            self.assertAlmostEqual(penalty['a'], 0.03 * 0.6931, places=3)
 
     def test_occupation_code_is_required(self):
         case = copy.deepcopy(CASE)
@@ -342,58 +370,113 @@ class DeliverableRouteTests(unittest.TestCase):
 
 
 class BuildRouteTests(unittest.TestCase):
-    def test_four_routes_are_built_from_filter_index_and_manifest(self):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        data = self.data = Path(self.tmp.name)
+        occ = lambda code: {'source_id': 'onet-31.0-' + code, 'version': '31.0', 'onet_code': code, 'soc_code': code[:7],
+                            'soc_major': code[:2] + '-0000', 'title': code, 'description': 'd', 'url': 'u', 'attribution': 'a',
+                            'tasks': [{'id': str(i), 'text': 'duty %d' % i, 'type': 'Core'} for i in range(12)], 'skills_and_activities': []}
+        codes = ['11-1011.00', '11-2021.00', '11-3031.00', '11-9199.00', '13-2011.00', '15-2051.00', '29-1141.00', '47-2061.00']
+        (data / 'occupations.json').write_text(json.dumps([occ(c) for c in codes] + [{**occ('13-9999.00'), 'tasks': []}]))
+        (data / 'soc.json').write_text('[]')
+        self.table = data / 'filter.csv'
+        self.table.write_text('onet_code,digitizable,digitizable_reason,mixed_route,supplemental_search\n' + ''.join(
+            '%s,%s,r,%s,\n' % (c, 'limited' if c.startswith('29') else 'no' if c.startswith('47') else 'yes',
+                               'no' if c in ('13-2011.00', '47-2061.00') else 'yes') for c in codes + ['13-9999.00']))
+        self.index = data / 'index'
+        self.index.mkdir()
+        db = sqlite3.connect(self.index / 'skills.sqlite')
+        db.execute('CREATE TABLE skills (skill_id TEXT PRIMARY KEY, name TEXT, description TEXT, source TEXT, repo TEXT,'
+                   ' url TEXT, path TEXT, n_words INTEGER, attachments TEXT, attachments_missing INTEGER, body TEXT)')
+        rows = [('dev%02d' % i, 'n', 'd', 'skillmd', 'devrepo%d' % (i % 3), '', 'p', 400, 'none', 0, 'Skill body') for i in range(40)]
+        rows += [('fin%d' % i, 'n', 'd', 'gym', 'finrepo', '', 'p', 400, 'none', 0, 'Skill body') for i in range(2)]
+        db.executemany('INSERT INTO skills VALUES (?,?,?,?,?,?,?,?,?,?,?)', rows)
+        db.commit()
+        db.close()
+        self.domains = {r[0]: '15-0000' if r[0].startswith('dev') else '13-0000' for r in rows}
+
+    def build(self, total, shares, seed=1, levels=('yes',), **extra):
         from workfactory.sources import source_pools
-        occ = lambda code, major: {'source_id': 'onet-31.0-' + code, 'version': '31.0', 'onet_code': code, 'soc_code': code[:7],
-                                   'soc_major': major, 'title': code, 'description': 'd', 'tasks': [{'id': '1', 'text': 't', 'type': 'Core'}],
-                                   'skills_and_activities': [], 'url': 'u', 'attribution': 'a'}
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp)
-            (data / 'occupations.json').write_text(json.dumps([occ('11-1011.00', '11-0000'), occ('13-2011.00', '13-0000'),
-                                                              occ('29-1141.00', '29-0000'), occ('47-2061.00', '47-0000')]))
-            (data / 'soc.json').write_text('[]')
-            table = data / 'filter.csv'
-            table.write_text('onet_code,digitizable,digitizable_reason,mixed_route,supplemental_search\n'
-                             '11-1011.00,yes,a,yes,\n13-2011.00,yes,a,no,\n29-1141.00,limited,b,yes,\n47-2061.00,no,c,no,\n')
-            index = data / 'index'
-            index.mkdir()
-            db = sqlite3.connect(index / 'skills.sqlite')
-            db.execute('CREATE TABLE skills (skill_id TEXT PRIMARY KEY, name TEXT, description TEXT, source TEXT, repo TEXT,'
-                       ' url TEXT, path TEXT, n_words INTEGER, attachments TEXT, attachments_missing INTEGER, body TEXT)')
-            db.executemany('INSERT INTO skills VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                           [('s%d' % i, 'name%d' % i, 'd', 'skillmd', 'r%d' % i, '', 'p', 400, 'none', 0, 'Skill body %d' % i) for i in range(3)])
-            db.commit()
-            db.close()
-            manifest = data / 'known.json'
-            manifest.write_text(json.dumps([{'url': 'https://example.org/plan.pdf', 'title': 'Plan', 'publisher': 'Org'}]))
-            with patch.object(source_pools, 'DATA', data):
-                report = source_pools.build_cases(0, 2, 1, -1, str(table), ('yes',), -1, str(index), str(manifest))
-                cases = json.loads((data / 'cases.json').read_text())
-                self.assertEqual(report['cases_by_route'], {'occupation': 2, 'mixed': 1, 'skill': 2, 'deliverable': 3})
-                routes = sorted((c['task_id'], c['source_metadata']['route']) for c in cases if c['stage'] == '01a_occupation')
-                self.assertEqual(routes, [('mixed-11-1011-00', 'mixed'), ('onet-11-1011-00', 'occupation'), ('onet-13-2011-00', 'occupation')])
-                skill = [c for c in cases if c['source_metadata']['route'] == 'skill'][0]
-                self.assertEqual(skill['source_materials'][0]['source_id'], 'skill-' + skill['source_metadata']['anchor_skill_id'])
-                self.assertTrue(skill['source_materials'][0]['content'].startswith('Skill body'))
-                seeded = [c for c in cases if c['source_metadata'].get('deliverable_search')]
-                self.assertEqual(sorted(c['task_id'] for c in seeded), ['deliverable-11-1011-00', 'deliverable-13-2011-00'])
-                self.assertTrue(all(c['stage'] == '01c_deliverable' and c['source_materials'] == [] for c in seeded))
-                self.assertEqual([c['source_metadata']['deliverable_url'] for c in cases if c['source_metadata'].get('deliverable_url')], ['https://example.org/plan.pdf'])
-                from workfactory.pipeline import pipeline_config
-                loaded = pipeline_config.source_cases({**pipeline_config.load_policy(), 'source_cases': str(data / 'cases.json')})
-                self.assertEqual(len(loaded), 8)
-                wider = source_pools.build_cases(0, 0, 1, -1, str(table), ('yes', 'limited'))
-                self.assertEqual((wider['occupation_cases'], wider['mixed_cases']), (3, 2))
-                with self.assertRaises(ValueError):
-                    source_pools.build_cases(0, 0, 1, 5, str(table), ('yes',))
-                with self.assertRaises(ValueError):
-                    source_pools.build_cases(0, 2, 1, 0, str(table), ('yes',))
-                manifest.write_text(json.dumps([{'url': 'http://insecure.example/a.pdf'}]))
-                with self.assertRaises(ValueError):
-                    source_pools.build_cases(0, 0, 1, 0, str(table), ('yes',), 0, None, str(manifest))
-                table.write_text('onet_code,digitizable,digitizable_reason,mixed_route,supplemental_search\n11-1011.00,yes,a,yes,\n')
-                with self.assertRaises(ValueError):
-                    source_pools.build_cases(0, 0, 1, 0, str(table), ('yes',))
+        with patch.object(source_pools, 'DATA', self.data), patch('workfactory.sources.skill_index.skill_domains', return_value=self.domains):
+            report = source_pools.build_cases(total, seed, shares, str(self.table), levels, str(self.index), **extra)
+        return report, json.loads((self.data / 'cases.json').read_text())
+
+    def test_rolls_requested_total_over_routes_and_is_reproducible(self):
+        shares = {'occupation': 3, 'skill': 2, 'deliverable': 2, 'mixed': 3}
+        report, cases = self.build(400, shares)
+        self.assertEqual((len(cases), report['case_count']), (400, 400))
+        self.assertEqual(set(report['cases_by_route']), set(shares))
+        self.assertTrue(80 < report['cases_by_route']['occupation'] < 160)
+        self.assertEqual(cases, self.build(400, shares)[1])
+        self.assertNotEqual(cases, self.build(400, shares, seed=2)[1])
+        from workfactory.pipeline import pipeline_config
+        loaded = pipeline_config.source_cases({**pipeline_config.load_policy(), 'source_cases': str(self.data / 'cases.json')})
+        self.assertEqual(len(loaded), 400)
+
+    def test_occupations_repeat_with_different_duties_and_stay_spread(self):
+        report, cases = self.build(300, {'occupation': 1})
+        codes = [c['source_metadata']['onet_code'] for c in cases]
+        self.assertEqual(set(codes), {'11-1011.00', '11-2021.00', '11-3031.00', '11-9199.00', '13-2011.00', '15-2051.00'})
+        per = {c: codes.count(c) for c in set(codes)}
+        self.assertLess(max(per.values()), 4 * min(per.values()))
+        majors = report['cases_by_major_group']
+        self.assertGreater(majors['11-0000'], majors['13-0000'])
+        self.assertLess(majors['11-0000'], 3.6 * majors['13-0000'])
+        one = [c for c in cases if c['source_metadata']['onet_code'] == '13-2011.00']
+        self.assertGreater(len({tuple(c['source_metadata']['focus_task_indexes']) for c in one}), len(one) * 0.8)
+        used = [i for c in one for i in c['source_metadata']['focus_task_indexes']]
+        self.assertEqual(set(used), set(range(12)))
+        self.assertLess(max(used.count(i) for i in range(12)), 2 * min(used.count(i) for i in range(12)))
+        self.assertTrue(all(4 <= len(c['source_metadata']['focus_task_indexes']) <= 6 and 'duty' in c['constraints']['scope'] for c in cases))
+        self.assertEqual(len({c['task_id'] for c in cases}), 300)
+
+    def test_mixed_respects_flag_and_limited_level_is_opt_in(self):
+        _, cases = self.build(60, {'mixed': 1})
+        self.assertNotIn('13-2011.00', {c['source_metadata']['onet_code'] for c in cases})
+        self.assertTrue(all(c['task_id'].startswith('mixed-') and c['source_metadata']['route'] == 'mixed' for c in cases))
+        _, wider = self.build(80, {'occupation': 1}, levels=('yes', 'limited'))
+        self.assertIn('29-1141.00', {c['source_metadata']['onet_code'] for c in wider})
+        self.assertNotIn('47-2061.00', {c['source_metadata']['onet_code'] for c in wider})
+
+    def test_skill_anchors_balance_domains_despite_a_dominant_one(self):
+        report, cases = self.build(120, {'skill': 1})
+        domains = report['skill_anchors_by_domain']
+        self.assertLess(abs(domains['13-0000'] - domains['15-0000']), 30)
+        self.assertGreater(report['skill_anchor_spread']['distinct'], 30)
+        self.assertLessEqual(report['skill_anchor_spread']['max_cases_per_source'], 40)
+        first = cases[0]
+        self.assertEqual(first['source_materials'][0]['source_id'], 'skill-' + first['source_metadata']['anchor_skill_id'])
+        self.assertEqual(first['source_materials'][0]['content'], 'Skill body')
+
+    def test_deliverable_cues_manifest_and_usage_ledger(self):
+        manifest = self.data / 'known.json'
+        manifest.write_text(json.dumps([{'url': 'https://example.org/plan.pdf', 'title': 'Plan'}]))
+        ledger = self.data / 'usage.json'
+        report, cases = self.build(30, {'deliverable': 1}, deliverable_manifest=str(manifest), ledger=str(ledger))
+        self.assertEqual((report['case_count'], report['listed_deliverables']), (31, 1))
+        seeded = [c for c in cases if c['source_metadata'].get('deliverable_search')]
+        self.assertTrue(all(c['stage'] == '01c_deliverable' and c['source_materials'] == [] for c in seeded))
+        self.assertEqual(sum(json.loads(ledger.read_text())['occupation'].values()), 30)
+        _, again = self.build(30, {'deliverable': 1}, ledger=str(ledger))
+        self.assertFalse({c['task_id'] for c in cases} & {c['task_id'] for c in again})
+        self.assertEqual(sum(json.loads(ledger.read_text())['occupation'].values()), 60)
+        self.assertLessEqual(max(json.loads(ledger.read_text())['occupation'].values()), 20)
+
+    def test_invalid_requests_fail(self):
+        from workfactory.sources import source_pools
+        for total, shares in ((0, {'occupation': 1}), (5, {'other': 1}), (5, {'occupation': 0})):
+            with self.assertRaises(ValueError):
+                self.build(total, shares)
+        with patch.object(source_pools, 'DATA', self.data):
+            with self.assertRaises(ValueError):
+                source_pools.build_cases(5, 1, {'skill': 1}, str(self.table))
+            with self.assertRaises(ValueError):
+                source_pools.build_cases(5, 1, {'mixed': 1})
+        bad = self.data / 'bad.json'
+        bad.write_text(json.dumps([{'url': 'http://insecure.example/a.pdf'}]))
+        with self.assertRaises(ValueError):
+            self.build(5, {'occupation': 1}, deliverable_manifest=str(bad))
 
     def test_committed_filter_table_is_consistent(self):
         from workfactory.sources.source_pools import occupation_filter

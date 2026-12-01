@@ -170,87 +170,145 @@ SCOPES={
  'deliverable':'Use the supplied real deliverable as the cue. Analyze its likely use, audience, content and implied production process, then derive an intent to produce, update, review or compare such an artifact. Distinguish what the artifact shows from newly synthesized context. Do not hand the existing artifact to the solver as the finished answer. Choose file formats by task needs.'}
 
 
-def build_cases(limit,skill_cases,seed,mixed_cases=0,filter_path=None,levels=('yes',),deliverable_cases=0,
-                index_dir=None,deliverable_manifest=None):
-    """Four routes: occupation, skill, deliverable, and mixed (occupation plus recalled skills plus a deliverable)."""
+ROUTES=('occupation','skill','deliverable','mixed')
+
+
+class Roller:
+    """Seeded random draws whose weights fall as a source is used, within and across batches."""
+    def __init__(self,seed,usage):
+        self.usage=usage
+        self.rng=random.Random(str(seed)+':'+str(sum(usage.get('case',{}).values())))
+    def count(self,kind,key):return self.usage.get(kind,{}).get(key,0)
+    def add(self,kind,key):
+        table=self.usage.setdefault(kind,{});table[key]=table.get(key,0)+1;return table[key]
+    def pick(self,kind,keys,prior=None):
+        """Weight falls with earlier picks, so rarely used keys catch up; long-run shares follow the prior."""
+        priors=[prior(k) if prior else 1.0 for k in keys]
+        weights=[p/(1+self.count(kind,k)/p) for p,k in zip(priors,keys)]
+        key=self.rng.choices(keys,weights=weights)[0];self.add(kind,key);return key
+
+
+def build_cases(total,seed,shares,filter_path=None,levels=('yes',),index_dir=None,deliverable_manifest=None,
+                ledger=None,focus=(4,6)):
+    """Roll `total` cases over four routes. Nothing is fixed per source; a source may yield many cases."""
+    if total<1:raise ValueError('total must be positive')
+    unknown=set(shares)-set(ROUTES)
+    if unknown or any(v<0 for v in shares.values()) or not sum(shares.values()):raise ValueError('Invalid route shares '+str(shares))
     occupations=json.loads((DATA/'occupations.json').read_text())
     allowed=None
     if filter_path:
         known,allowed=occupation_filter(filter_path,levels)
-        unknown=[o['onet_code'] for o in occupations if o['onet_code'] not in known]
-        if unknown:raise ValueError('Occupations missing from filter table '+', '.join(unknown[:5]))
+        missing=[o['onet_code'] for o in occupations if o['onet_code'] not in known]
+        if missing:raise ValueError('Occupations missing from filter table '+', '.join(missing[:5]))
         occupations=[o for o in occupations if o['onet_code'] in allowed]
+    occupations=[o for o in occupations if o['tasks']]
     soc_path=DATA/'soc.json'
     if not soc_path.exists():raise ValueError('SOC snapshot missing; fetch-soc first')
     soc={x['code']:x for x in json.loads(soc_path.read_text())}
-    selected=balanced(occupations,seed)
-    if limit:selected=selected[:limit]
-    base=[]
-    for o in selected:
+    usage=json.loads(Path(ledger).read_text()) if ledger and Path(ledger).exists() else {}
+    roll=Roller(seed,usage)
+    by_code={o['onet_code']:o for o in occupations}
+    def grouped(codes):
+        groups=defaultdict(list)
+        for code in codes:groups[by_code[code]['soc_major']].append(code)
+        return {k:sorted(v) for k,v in sorted(groups.items())}
+    pools={'all':grouped(by_code),'mixed':grouped([c for c in by_code if allowed and allowed[c]['mixed_route']])}
+    names=[r for r in ROUTES if shares.get(r,0)>0]
+    if 'mixed' in names and not pools['mixed']:raise ValueError('Mixed route needs the occupation filter table')
+    if 'skill' in names and not index_dir:raise ValueError('Skill route needs skill_index_dir')
+    routes=roll.rng.choices(names,weights=[shares[r] for r in names],k=total)
+
+    def draw_occupation(pool):
+        # Group weight grows a little slower than its size, so no group and no single occupation dominates.
+        major=roll.pick('major',list(pool),prior=lambda m:len(pool[m])**0.8)
+        code=roll.pick('occupation',pool[major]);o=by_code[code]
+        left=list(range(len(o['tasks'])));chosen=[]
+        for _ in range(min(roll.rng.randint(*focus),len(left))):
+            key=roll.pick('task',[code+'|'+str(i) for i in left]);i=int(key.rsplit('|',1)[1]);left.remove(i);chosen.append(i)
+        return o,sorted(chosen)
+
+    def occupation_case(route,o,indexes):
         spec={'occupation':o['title'],'description':o['description'],'tasks':o['tasks'],
               'skills_and_activities':o['skills_and_activities'],'soc_code':o['soc_code'],'onet_code':o['onet_code']}
         materials=[{'source_id':o['source_id'],'provenance':o['attribution']+'; '+o['url'],
                     'content':json.dumps(spec,ensure_ascii=False),'url':o['url'],'sha256':hashlib.sha256(json.dumps(spec,sort_keys=True).encode()).hexdigest()}]
         matched=soc.get(o['soc_code']);major=soc.get(o['soc_major'])
         if matched:materials.append({'source_id':'soc-2018-'+matched['code'],'provenance':matched['url'],'content':json.dumps({'detailed_occupation':matched,'major_group':major},ensure_ascii=False)})
-        base.append(({'task_id':'onet-'+o['onet_code'].replace('.','-'),'stage':'01a_occupation',
-            'source_materials':materials,'source_metadata':{'soc_major':o['soc_major'],'onet_version':o['version'],'onet_code':o['onet_code'],'route':'occupation',
+        duties=[o['tasks'][i] for i in indexes]
+        slug=o['onet_code'].replace('.','-')
+        return {'task_id':('onet-' if route=='occupation' else 'mixed-')+slug+'-%03d'%roll.add('case',route+':'+o['onet_code']),'stage':'01a_occupation',
+            'source_materials':materials,
+            'source_metadata':{'soc_major':o['soc_major'],'onet_version':o['version'],'onet_code':o['onet_code'],'route':route,
+                'focus_task_indexes':indexes,'focus_task_ids':[t['id'] for t in duties],
                 **({'digitizable':allowed[o['onet_code']]['digitizable'],'supplemental_search':allowed[o['onet_code']]['supplemental_search']} if allowed else {})},
-            'constraints':{'synthesis_allowed':True,'scope':SCOPES['occupation']}},o))
-    def take(pool,count,what):
-        if count>len(pool):raise ValueError('Only '+str(len(pool))+' occupations are available for '+what)
-        return pool if count<0 else pool[:count]
-    # Mixed route: the same occupation material, joined at run time by recalled skills and a real deliverable.
-    if mixed_cases and not allowed:raise ValueError('Mixed cases need the occupation filter table')
-    eligible=[x for x in base if allowed and allowed[x[1]['onet_code']]['mixed_route']]
-    mixed=take(eligible,mixed_cases,'the mixed route')
-    # Occupations in the mixed route stay in the occupation route; each source yields more than one task.
-    result=[c for c,_ in base]
-    occupation_count=len(result)
-    for c,_ in mixed:
-        m=copy.deepcopy(c);m['task_id']='mixed-'+c['task_id'][len('onet-'):];m['source_metadata']['route']='mixed'
-        result.append(m)
-    # Skill route: one anchor skill from the local index; related skills are recalled and composed at run time.
-    if skill_cases:
-        if not index_dir:raise ValueError('Skill cases need skill_index_dir')
-        from workfactory.sources.skill_index import sample_anchors,read_documents,material
-        folder=Path(index_dir) if Path(index_dir).is_absolute() else ROOT/index_dir
-        anchors=sample_anchors(folder,skill_cases,seed);docs=read_documents(folder,anchors)
-        for sid in anchors:
-            d=material(docs[sid])
-            result.append({'task_id':'skill-'+sid,'stage':'01b_skill',
-                'source_materials':[{k:d[k] for k in ('source_id','provenance','url','sha256','content')}],
-                'source_metadata':{'route':'skill','anchor_skill_id':sid,'skill_name':d['name']},
+            'constraints':{'synthesis_allowed':True,'scope':SCOPES['occupation']+' This case is one of several for the occupation. Build the work around these duties and do not drift to the occupation\'s most typical work: '+' | '.join(t['text'] for t in duties)}}
+
+    result=[]
+    anchors=None
+    for route in routes:
+        if route in ('occupation','mixed'):
+            o,indexes=draw_occupation(pools['mixed' if route=='mixed' else 'all'])
+            result.append(occupation_case(route,o,indexes))
+        elif route=='deliverable':
+            # The occupation and a few duties only steer the search; they never become intent material.
+            o,indexes=draw_occupation(pools['all'])
+            cue={'occupation':o['title'],'description':o['description'],'typical_work':[o['tasks'][i]['text'] for i in indexes]}
+            result.append({'task_id':'deliverable-'+o['onet_code'].replace('.','-')+'-%03d'%roll.add('case','deliverable:'+o['onet_code']),
+                'stage':'01c_deliverable','source_materials':[],
+                'source_metadata':{'route':'deliverable','soc_major':o['soc_major'],'search_cue_onet_code':o['onet_code'],'focus_task_indexes':indexes,
+                    'deliverable_search':[{'source_id':'search-cue-'+o['onet_code'],'content':json.dumps(cue,ensure_ascii=False)}]},
+                'constraints':{'synthesis_allowed':True,'scope':SCOPES['deliverable']}})
+        else:
+            if anchors is None:
+                from workfactory.sources.skill_index import anchor_pool,skill_domains
+                folder=Path(index_dir) if Path(index_dir).is_absolute() else ROOT/index_dir
+                domain=skill_domains(folder,list(by_code));anchors=defaultdict(lambda:defaultdict(list))
+                for sid,repo in anchor_pool(folder):
+                    if sid in domain:anchors[domain[sid]][repo].append(sid)
+                if not anchors:raise ValueError('No anchor skills close to the selected occupations')
+            # Equal chance per occupational domain, then per repository, then per skill; all usage-weighted.
+            group=roll.pick('skill_domain',sorted(anchors));repo=roll.pick('skill_repo',sorted(anchors[group]))
+            sid=roll.pick('skill',anchors[group][repo])
+            result.append({'task_id':'skill-'+sid+'-%03d'%roll.add('case','skill:'+sid),'stage':'01b_skill','source_materials':[],
+                'source_metadata':{'route':'skill','anchor_skill_id':sid,'skill_domain':group},
                 'constraints':{'synthesis_allowed':True,'scope':SCOPES['skill']}})
-    # Deliverable route: a real artifact is the only intent material. The occupation is a search cue, not a source.
-    seeds=take(base,deliverable_cases,'the deliverable route')
-    for c,o in seeds:
-        cue={'occupation':o['title'],'description':o['description'],'typical_work':[t['text'] for t in o['tasks'][:6]]}
-        result.append({'task_id':'deliverable-'+c['task_id'][len('onet-'):],'stage':'01c_deliverable','source_materials':[],
-            'source_metadata':{'route':'deliverable','soc_major':o['soc_major'],'search_cue_onet_code':o['onet_code'],
-                'deliverable_search':[{'source_id':'search-cue-'+o['onet_code'],'content':json.dumps(cue,ensure_ascii=False)}]},
-            'constraints':{'synthesis_allowed':True,'scope':SCOPES['deliverable']}})
+    picked=sorted({c['source_metadata']['anchor_skill_id'] for c in result if c['source_metadata']['route']=='skill'})
+    if picked:
+        from workfactory.sources.skill_index import read_documents,material
+        docs=read_documents(folder,picked)
+        for c in result:
+            if c['source_metadata']['route']=='skill':
+                d=material(docs[c['source_metadata']['anchor_skill_id']])
+                c['source_materials']=[{k:d[k] for k in ('source_id','provenance','url','sha256','content')}]
+                c['source_metadata']['skill_name']=d['name']
     listed=json.loads(Path(deliverable_manifest).read_text()) if deliverable_manifest else []
     for item in listed:
         if not str(item.get('url','')).startswith('https://'):raise ValueError('Deliverable manifest entries need a public HTTPS url')
         result.append({'task_id':'deliverable-url-'+hashlib.sha256(item['url'].encode()).hexdigest()[:12],'stage':'01c_deliverable','source_materials':[],
             'source_metadata':{'route':'deliverable','deliverable_url':item['url'],'deliverable_title':item.get('title',''),'publisher':item.get('publisher','')},
             'constraints':{'synthesis_allowed':True,'scope':SCOPES['deliverable']}})
-    if not result:raise ValueError('No source-backed cases built')
     if len({c['task_id'] for c in result})!=len(result):raise ValueError('Duplicate task IDs built')
     save(DATA/'cases.json',result)
-    routes=defaultdict(int);majors=defaultdict(int)
-    for c in result:
-        routes[c['source_metadata']['route']]+=1
-        if c['source_metadata']['route']=='occupation':majors[c['source_metadata']['soc_major']]+=1
-    report={'case_count':len(result),'cases_by_route':dict(routes),'occupation_cases':occupation_count,'mixed_cases':len(mixed),
-        'mixed_eligible_occupations':len(eligible),'skill_cases':skill_cases,'deliverable_cases':len(seeds)+len(listed),
-        'occupation_records_after_filter':len(occupations),'soc_records':len(soc),
-        'occupation_task_statements':sum(len(o['tasks']) for o in occupations),
-        'occupation_filter':str(filter_path) if filter_path else None,'digitizable_levels':list(levels),
-        'skill_index':str(index_dir) if skill_cases else None,'selected_major_groups':dict(majors),'seed':seed,
-        'sampling':'Round-robin SOC major groups over digitizable occupations; skill anchors round-robin over repositories in the local index; skills and deliverables are recalled and judged at run time. One case per occupation per route. Not paper frequency replication.',
-        'pending':['Several distinct cases per occupation or anchor for larger batches','Shared deliverable cache across tasks']}
+    if ledger:save(ledger,usage)
+    def spread(values):
+        counts=defaultdict(int)
+        for v in values:counts[v]+=1
+        ordered=sorted(counts.values(),reverse=True)
+        return {'distinct':len(counts),'max_cases_per_source':ordered[0] if ordered else 0,
+                'share_of_top_10_percent':round(sum(ordered[:max(1,len(ordered)//10)])/max(1,sum(ordered)),3)},dict(sorted(counts.items()))
+    routes_count=spread(c['source_metadata']['route'] for c in result)[1]
+    occ=[c['source_metadata'].get('onet_code') or c['source_metadata'].get('search_cue_onet_code') for c in result]
+    occ=[c for c in occ if c]
+    skills=[c['source_metadata']['anchor_skill_id'] for c in result if c['source_metadata']['route']=='skill']
+    report={'case_count':len(result),'requested_total':total,'route_shares':shares,'cases_by_route':routes_count,
+        'occupations_available':len(by_code),'mixed_eligible_occupations':sum(map(len,pools['mixed'].values())),
+        'occupation_spread':spread(occ)[0],'cases_by_major_group':spread(c[:2]+'-0000' for c in occ)[1],
+        'skill_anchor_spread':spread(skills)[0],
+        'skill_anchors_by_domain':spread(c['source_metadata']['skill_domain'] for c in result if c['source_metadata']['route']=='skill')[1],
+        'skill_anchor_repositories':len({c['source_materials'][0]['provenance'] for c in result if c['source_metadata']['route']=='skill'}),
+        'listed_deliverables':len(listed),'occupation_filter':str(filter_path) if filter_path else None,'digitizable_levels':list(levels),
+        'usage_ledger':str(ledger) if ledger else None,'seed':seed,
+        'sampling':'Each case is a random roll: route by share, then source with weight prior/(1+earlier picks/prior). Occupations: SOC major group with prior size^0.8, then occupation, then 4 to 6 duties. Skill anchors: occupational domain, then repository, then skill. No employment-based weights. Not paper frequency replication.'}
     save(DATA/'statistics.json',report);return report
 
 
@@ -259,13 +317,20 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='action',required=True)
     a=sub.add_parser('fetch-onet');a.add_argument('--version',default=settings['onet_version'])
     a=sub.add_parser('fetch-soc');a.add_argument('--import-html')
-    a=sub.add_parser('build');a.add_argument('--occupations',type=int,default=settings['occupation_limit']);a.add_argument('--skill-cases',type=int,default=settings['skill_case_count']);a.add_argument('--seed',type=int,default=settings['sampling_seed'])
-    a.add_argument('--mixed-cases',type=int,default=settings.get('mixed_case_count',0),help='Mixed-route cases; -1 for every eligible occupation')
-    a.add_argument('--occupation-filter',default=settings.get('occupation_filter'));a.add_argument('--deliverable-cases',type=int,default=settings.get('deliverable_case_count',0),help='Deliverable-route cases; -1 for every selected occupation');a.add_argument('--deliverable-manifest',help='JSON list of {url,title,publisher} for known real deliverables');a.add_argument('--skill-index',default=settings.get('skill_index_dir'));a.add_argument('--digitizable',nargs='+',default=settings.get('digitizable_levels',['yes']),choices=['yes','limited'])
+    a=sub.add_parser('build');a.add_argument('--total',type=int,default=settings.get('total_cases',1000),help='Number of cases to roll')
+    a.add_argument('--route',action='append',metavar='NAME=SHARE',help='Route share, repeatable; overrides config route_shares')
+    a.add_argument('--seed',type=int,default=settings['sampling_seed'])
+    a.add_argument('--occupation-filter',default=settings.get('occupation_filter'));a.add_argument('--digitizable',nargs='+',default=settings.get('digitizable_levels',['yes']),choices=['yes','limited'])
+    a.add_argument('--skill-index',default=settings.get('skill_index_dir'));a.add_argument('--deliverable-manifest',help='JSON list of {url,title,publisher} for known real deliverables')
+    a.add_argument('--usage-ledger',help='JSON file of earlier picks; read if present and updated, so later batches favour unused sources')
     args=p.parse_args()
     if args.action=='fetch-onet':print('Occupation records',len(fetch_onet(args.version)))
     elif args.action=='fetch-soc':print('SOC records',len(fetch_soc(args.import_html)))
-    else:print(json.dumps(build_cases(args.occupations,args.skill_cases,args.seed,args.mixed_cases,args.occupation_filter,tuple(args.digitizable),args.deliverable_cases,args.skill_index,args.deliverable_manifest),indent=2))
+    else:
+        shares=dict(settings.get('route_shares',{}))
+        if args.route:shares={k:float(v) for k,v in (item.split('=',1) for item in args.route)}
+        print(json.dumps(build_cases(args.total,args.seed,shares,args.occupation_filter,tuple(args.digitizable),
+                                     args.skill_index,args.deliverable_manifest,args.usage_ledger),indent=2,ensure_ascii=False))
 
 
 if __name__=='__main__':main()

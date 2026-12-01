@@ -6,6 +6,7 @@ materialized task, so all facts needed to solve must be placed in that task.
 """
 import hashlib
 import json
+import os
 import re
 import subprocess
 import urllib.request
@@ -30,7 +31,14 @@ def source_urls(raw):
 
 def parse_research(text):
     text=re.sub(r'^```(?:json)?\s*|\s*```$', '',text.strip())
-    result=json.loads(text)
+    try:
+        result=json.loads(text)
+    except json.JSONDecodeError:
+        # The model sometimes writes a sentence of narration before the JSON object.
+        # Skip that prose, but never accept a truncated object.
+        start=text.find('{')
+        if start<0:raise
+        result,_end=json.JSONDecoder().raw_decode(text[start:])
     for key in ('professional_context','deliverable_title','deliverable_url','publisher','why_relevant'):
         if not isinstance(result.get(key),str) or not result[key].strip():
             raise ValueError('Search response missing '+key)
@@ -40,26 +48,65 @@ def parse_research(text):
 
 
 EXTRACTOR=Path(__file__).with_name('pdf_extraction.py').read_text() + '\n' + r'''
-import json,sys,zipfile,xml.etree.ElementTree as E
+import json,sys,zipfile,subprocess,xml.etree.ElementTree as E
 from pathlib import Path
 from html.parser import HTMLParser
-p=Path('/source/artifact');b=p.read_bytes()
+p=Path('/source/artifact');b=p.read_bytes();head=b[:8]
+def office_text(hints=()):
+ out=Path('/tmp/wf-conv');out.mkdir(parents=True,exist_ok=True)
+ last=''
+ for suffix in (list(hints) or [p.suffix or '']):
+  for old in out.glob('*.txt'):old.unlink()
+  src=out/('input'+suffix);src.write_bytes(b)
+  for target in ('txt:Text (encoded):UTF8','txt:Text'):
+   r=subprocess.run(['soffice','--headless','-env:UserInstallation=file:///tmp/wf-lo-profile','--convert-to',target,'--outdir',str(out),str(src)],capture_output=True,text=True,timeout=900)
+   files=sorted(out.glob('*.txt'))
+   if files:return files[-1].read_text(errors='replace')
+   last=r.stderr
+ raise RuntimeError('office_conversion_failed '+last[-400:])
+def image_text(suffix):
+ out=Path('/tmp/wf-ocr');out.mkdir(parents=True,exist_ok=True)
+ src=out/('page'+suffix);src.write_bytes(b)
+ r=subprocess.run(['tesseract',str(src),'stdout','-l','eng+chi_sim','--psm','3'],capture_output=True,text=True,timeout=600)
+ if r.returncode:raise RuntimeError('ocr_failed '+r.stderr[-300:])
+ return r.stdout
+class Html(HTMLParser):
+ def __init__(self):super().__init__();self.parts=[];self.skip=0
+ def handle_starttag(self,tag,attrs):
+  if tag in ('script','style'):self.skip+=1
+ def handle_endtag(self,tag):
+  if tag in ('script','style'):self.skip=max(0,self.skip-1)
+ def handle_data(self,data):
+  if not self.skip:self.parts.append(data)
+def as_text():
+ for enc in ('utf-8','gb18030','latin-1'):
+  try:
+   t=b.decode(enc)
+   if sum(ch.isprintable() or ch in '\n\r\t' for ch in t[:4000])>=len(t[:4000])*0.9:return t
+  except UnicodeDecodeError:continue
+ return None
+IMAGE_MAGIC={b'\x89PNG':'.png',b'\xff\xd8\xff':'.jpg',b'II*\x00':'.tif',b'MM\x00*':'.tif',b'BM':'.bmp',b'GIF8':'.gif'}
 if b.startswith(b'%PDF'):
  t=extract_pdf(p,sys.stderr)
-elif zipfile.is_zipfile(p):
+elif any(b.startswith(m) for m in IMAGE_MAGIC):
+ t=image_text(next(v for k,v in IMAGE_MAGIC.items() if b.startswith(k)))
+elif head[:4]==b'PK\x03\x04':
  with zipfile.ZipFile(p) as z:
-  names=[n for n in z.namelist() if n.startswith(('word/','ppt/slides/','xl/worksheets/','xl/sharedStrings')) and n.endswith('.xml')]
+  names=[n for n in z.namelist() if n.endswith('.xml') and n.startswith(('word/','ppt/slides/','ppt/notesSlides/','xl/worksheets/','xl/sharedStrings'))]
   t='\n'.join(n+'\n'+' '.join(E.fromstring(z.read(n)).itertext()) for n in names)
+ if not t.strip():t=office_text()
+elif b.lstrip()[:5].lower()==b'{\\rtf':
+ t=office_text(['.rtf'])
+elif head==b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
+ t=office_text(['.doc','.xls','.ppt'])
 else:
- class Text(HTMLParser):
-  def __init__(self):super().__init__();self.parts=[];self.skip=0
-  def handle_starttag(self,tag,attrs):
-   if tag in ('script','style'):self.skip+=1
-  def handle_endtag(self,tag):
-   if tag in ('script','style'):self.skip=max(0,self.skip-1)
-  def handle_data(self,data):
-   if not self.skip:self.parts.append(data)
- h=Text();h.feed(b.decode('utf-8',errors='replace'));t='\n'.join(h.parts)
+ probe=p.suffix.lower()
+ if probe in {'.html','.htm','.xhtml'}:
+  h=Html();h.feed(b.decode('utf-8',errors='replace'));t='\n'.join(h.parts)
+ else:
+  plain=as_text()
+  if plain is not None:t=plain
+  else:t=office_text()
 print(t)
 '''
 
@@ -112,6 +159,7 @@ def download_deliverable(url, folder, image):
         container_name = 'workfactory-extract-' + uuid.uuid4().hex
         try:
             result=subprocess.run(['docker','run','--rm','--name',container_name,'--network','none','--memory','512m','--cpus','1',
+                '--user',f'{os.getuid()}:{os.getgid()}','--env','HOME=/tmp',
                 '--mount',f'type=bind,src={folder.resolve()},dst=/source,readonly',image,'python','-c',EXTRACTOR],capture_output=True,text=True,timeout=1800,check=False)
         except subprocess.TimeoutExpired as exc:
             subprocess.run(['docker','rm','-f',container_name], capture_output=True, timeout=30, check=False)
@@ -149,6 +197,8 @@ def find_deliverable(sources,folder,config,focus='the occupation and skills belo
     """Search, download and parse one real deliverable; every rejected candidate is retained."""
     policy=config['_POLICY'];settings=policy.get('retrieval',{})
     if settings.get('backend')!='responses_web_search':raise ValueError('Configure the authorized Responses web search backend')
+    models=settings.get('models') or ([settings['model']] if settings.get('model') else [])
+    if models:config={**config,'OPENAI_MODEL':models[0],'OPENAI_API_MODE':'responses','_MODEL_FALLBACK':models[1:] if len(models)>1 else []}
     if config.get('OPENAI_API_MODE')!='responses':raise ValueError('Native web retrieval requires Responses mode')
     query=('Search the internet for official professional context and ONE existing real professional deliverable closely related to '+focus+'. '
            'The artifact should be a completed public report, communication plan, training plan, assessment, or equivalent actual work product, preferably a directly downloadable PDF on its original government, university or organization website. '

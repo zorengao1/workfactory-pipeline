@@ -15,9 +15,11 @@ from workfactory.clients.pilot import complete
 
 DEFAULTS = dict(enabled=True, backend='local_index', index_dir='data/skill_index',
                 per_query=5, initial_candidates=15, extra_candidates=10, max_research_rounds=1,
-                min_similarity=0.4, max_skill_words=4000, neighbor_min_similarity=0.5,
-                neighbor_max_similarity=0.85, min_selected=2, max_selected=4,
-                skill_route_min_selected=1, min_operations=6, min_chain_depth=4)
+                min_similarity=0.4, max_skill_words=None, neighbor_min_similarity=0.5,
+                neighbor_max_similarity=0.85, min_selected=2, max_selected=None,
+                skill_route_min_selected=1, min_operations=6, min_chain_depth=4,
+                max_operations=None, max_chain_depth=None,
+                usage_penalty=0.03)
 CAP = obj(id=TEXT, operation=TEXT, input=TEXT, output=TEXT)
 SELECTED = obj(source_id=TEXT, capability_ids=array(TEXT, 1), evidence_quote=TEXT,
                role=TEXT, inputs=array(TEXT, 1), outputs=array(TEXT, 1))
@@ -46,24 +48,51 @@ def settings(config):
     policy = {**DEFAULTS, **config.get('_POLICY', {}).get('skill_discovery', {})}
     if policy['backend'] != 'local_index':
         raise ValueError('Skill discovery only supports the local_index backend, got ' + str(policy['backend']))
-    for key in ('per_query', 'initial_candidates', 'extra_candidates', 'min_selected', 'max_selected',
+    for key in ('per_query', 'initial_candidates', 'extra_candidates', 'min_selected',
                 'skill_route_min_selected', 'min_operations', 'min_chain_depth'):
         if type(policy[key]) is not int or policy[key] < 1:
             raise ValueError('Invalid skill discovery setting ' + key)
     if type(policy['max_research_rounds']) is not int or policy['max_research_rounds'] < 0:
         raise ValueError('Expected nonnegative retry rounds')
-    for key in ('min_similarity', 'neighbor_min_similarity', 'neighbor_max_similarity'):
+    for key in ('min_similarity', 'neighbor_min_similarity', 'neighbor_max_similarity', 'usage_penalty'):
         if not isinstance(policy[key], (int, float)) or isinstance(policy[key], bool) or not 0 <= policy[key] <= 1:
             raise ValueError('Invalid skill discovery setting ' + key)
-    if type(policy['max_skill_words']) is not int or policy['max_skill_words'] < 50:
+    # No upper bound on skill body length or on how many skills one task may combine.
+    if policy['max_skill_words'] is not None and (type(policy['max_skill_words']) is not int or policy['max_skill_words'] < 50):
         raise ValueError('Invalid skill discovery setting max_skill_words')
-    if policy['min_selected'] > policy['max_selected'] or policy['skill_route_min_selected'] > policy['max_selected']:
-        raise ValueError('Invalid selected skill range')
+    # Optional upper bounds; setting an upper bound equal to its lower bound fixes the value exactly.
+    for low, high in (('min_operations', 'max_operations'), ('min_chain_depth', 'max_chain_depth')):
+        if policy[high] is not None and (type(policy[high]) is not int or policy[high] < policy[low]):
+            raise ValueError('Invalid skill discovery setting ' + high)
+    if (policy['max_operations'] or 10**9) < policy['min_chain_depth']:
+        raise ValueError('A dependency chain cannot be deeper than the number of operations')
+    if policy['max_selected'] is not None:
+        if type(policy['max_selected']) is not int or policy['max_selected'] < 1:
+            raise ValueError('Invalid skill discovery setting max_selected')
+        if policy['min_selected'] > policy['max_selected'] or policy['skill_route_min_selected'] > policy['max_selected']:
+            raise ValueError('Invalid selected skill range')
     return policy
 
 
 class DiscoveryRejected(ValueError):
     pass
+
+
+def skill_usage(config, add=None):
+    """Batch-wide count of accepted skills, shared by concurrent tasks through a file lock."""
+    path = config.get('_SKILL_USAGE')
+    if not path:
+        return {}
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix('.lock').open('a+') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        counts = json.loads(path.read_text()) if path.exists() else {}
+        if add:
+            for sid in add:
+                counts[sid] = counts.get(sid, 0) + 1
+            save(path, counts)
+        return counts
 
 
 def ask(kind, payload, schema, folder, config):
@@ -101,7 +130,8 @@ def review_errors(plan, review, documents, policy, synthesis_allowed):
     caps = {c['id'] for c in plan['capabilities']}
     chosen = review['selected']
     ids = [s['source_id'] for s in chosen]
-    if not policy['min_selected'] <= len(set(ids)) == len(ids) <= policy['max_selected']:
+    upper = policy['max_selected'] if policy['max_selected'] is not None else len(ids)
+    if not policy['min_selected'] <= len(set(ids)) == len(ids) <= upper:
         errors.append('Select distinct complementary skills within configured range')
     covered = set()
     for s in chosen:
@@ -121,6 +151,8 @@ def review_errors(plan, review, documents, policy, synthesis_allowed):
     used = set()
     if len(steps) < policy['min_operations']:
         errors.append('Too few substantive operations')
+    if policy.get('max_operations') is not None and len(steps) > policy['max_operations']:
+        errors.append('Too many operations: steps must number at most %d, got %d' % (policy['max_operations'], len(steps)))
     operations = set()
     for step in steps:
         if step['source_id'] not in ids:
@@ -135,6 +167,8 @@ def review_errors(plan, review, documents, policy, synthesis_allowed):
         errors.append('Unused skills or duplicated operations')
     if max(depths.values(), default=0) < policy['min_chain_depth']:
         errors.append('Insufficient dependent workflow depth')
+    if policy.get('max_chain_depth') is not None and max(depths.values(), default=0) > policy['max_chain_depth']:
+        errors.append('Dependency chain too deep: longest chain must have at most %d levels, got %d' % (policy['max_chain_depth'], max(depths.values())))
     return errors
 
 
@@ -182,8 +216,11 @@ def _enrich(case, folder, config, policy, index):
         if not code:
             raise ValueError('Mixed route recall needs source_metadata.onet_code')
         kind, anchor, documents = 'judge', None, []
-        recall = lambda limit, seen: index.candidates(code, limit, policy['per_query'], policy['min_similarity'],
-                                                     50, policy['max_skill_words'], exclude=seen)
+        import math
+        recall = lambda limit, seen: index.candidates(
+            code, limit, policy['per_query'], policy['min_similarity'], 50, policy['max_skill_words'], exclude=seen,
+            tasks=meta.get('focus_task_indexes'),
+            penalty={sid: policy['usage_penalty'] * math.log1p(n) for sid, n in skill_usage(config).items()})
         method = 'local embedding index by occupation + full-body LLM judge'
     elif route == 'skill':
         anchor = meta.get('anchor_skill_id')
@@ -231,7 +268,9 @@ def _enrich(case, folder, config, policy, index):
             errors.append('Anchor skill must be part of the workflow')
         save(round_dir / 'coverage.json', dict(review=review, errors=errors, candidate_count=len(documents)))
         if review['decision'] == 'ready' and not errors:
-            return accept(case, folder, plan, review, documents, method, round_no + 1, dict(index=index.identity))
+            result = accept(case, folder, plan, review, documents, method, round_no + 1, dict(index=index.identity))
+            skill_usage(config, [s['source_id'][len('skill-'):] for s in review['selected']])
+            return result
         if review['decision'] == 'reject':
             break
         previous_feedback = errors + review['missing_capabilities']
